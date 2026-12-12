@@ -1,0 +1,140 @@
+"""Load the original files for a pair of locally archived notice versions."""
+
+import hashlib
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Self
+from urllib.parse import quote
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from .analysis import Document, Snapshot
+from .contracts import Identifier, RevisionRequest
+from .document_parser import DocumentParseError, parse_document
+
+
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")]
+
+
+class NoticeInputError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class NoticeFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Identifier
+    file_name: Identifier
+    storage_key: Identifier
+    source_url: str | None = None
+    content_sha256: Sha256 | None = None
+
+
+class NoticeVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Identifier
+    notice_number: Identifier
+    version_number: int = Field(ge=1, strict=True)
+    official_revision: Identifier | None
+    body: NoticeFile
+    attachments: list[NoticeFile]
+
+    @model_validator(mode="after")
+    def unique_document_ids(self) -> Self:
+        document_ids = {self.body.id, *(file.id for file in self.attachments)}
+        if len(document_ids) != 1 + len(self.attachments):
+            raise ValueError("한 공고 버전 안에 같은 문서 ID가 두 번 이상 등록되어 있습니다.")
+        return self
+
+
+class NoticeManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    versions: list[NoticeVersion]
+
+    @model_validator(mode="after")
+    def unique_version_ids(self) -> Self:
+        ids = {version.id for version in self.versions}
+        keys = {(version.notice_number, version.version_number) for version in self.versions}
+        if len(ids) != len(self.versions) or len(keys) != len(self.versions):
+            raise ValueError("공고 버전 ID 또는 공고별 저장 순번이 중복되어 있습니다.")
+        return self
+
+
+class RevisionDocuments(BaseModel):
+    fromVersionId: Identifier
+    toVersionId: Identifier
+    previous: Snapshot
+    current: Snapshot
+    attachments: dict[str, str | None]
+
+
+def _read_original(document_root: Path, file: NoticeFile) -> bytes:
+    key = PurePosixPath(file.storage_key)
+    if key.is_absolute() or not key.parts or ".." in key.parts or "\\" in file.storage_key or "\0" in file.storage_key:
+        raise NoticeInputError("INVALID_DOCUMENT_STORAGE_KEY", f"{file.file_name}의 저장 키가 올바르지 않습니다.")
+
+    try:
+        root = document_root.resolve(strict=True)
+        original = root.joinpath(*key.parts).resolve(strict=True)
+        if not original.is_relative_to(root) or not original.is_file():
+            raise NoticeInputError("INVALID_DOCUMENT_STORAGE_KEY", f"{file.file_name}의 저장 키가 올바르지 않습니다.")
+        data = original.read_bytes()
+    except FileNotFoundError as exc:
+        raise NoticeInputError("DOCUMENT_NOT_FOUND", f"{file.file_name} 원문을 찾을 수 없습니다.") from exc
+    except (OSError, RuntimeError) as exc:
+        raise NoticeInputError("DOCUMENT_READ_FAILED", f"{file.file_name} 원문을 읽을 수 없습니다.") from exc
+
+    if file.content_sha256 is not None and hashlib.sha256(data).hexdigest() != file.content_sha256.lower():
+        raise NoticeInputError("DOCUMENT_HASH_MISMATCH", f"{file.file_name} 원문 해시가 등록된 값과 일치하지 않습니다.")
+    return data
+
+
+def _load_version(version: NoticeVersion, document_root: Path) -> tuple[Snapshot, dict[str, str | None]]:
+    documents: list[Document] = []
+    attachment_ids: dict[str, str | None] = {}
+    for file in (version.body, *version.attachments):
+        data = _read_original(document_root, file)
+        try:
+            blocks = parse_document(data, file.file_name)
+        except DocumentParseError as exc:
+            raise NoticeInputError(exc.code, f"{file.file_name} 원문을 분석할 수 없습니다. {exc}") from exc
+        document_id = f"{quote(version.id, safe='')}/{quote(file.id, safe='')}"
+        documents.append(Document(document_id=document_id, name=file.file_name, source_url=file.source_url, blocks=blocks))
+        attachment_ids[document_id] = None if file is version.body else file.id
+    return Snapshot(notice_number=version.notice_number, revision=version.official_revision, documents=documents), attachment_ids
+
+
+def load_revision_documents(
+    request: RevisionRequest, *, manifest_path: str | Path, document_root: str | Path | None = None
+) -> RevisionDocuments:
+    manifest_file = Path(manifest_path)
+    try:
+        manifest = NoticeManifest.model_validate_json(manifest_file.read_bytes())
+    except FileNotFoundError as exc:
+        raise NoticeInputError("NOTICE_MANIFEST_NOT_FOUND", "로컬 공고 목록을 찾을 수 없습니다.") from exc
+    except OSError as exc:
+        raise NoticeInputError("NOTICE_MANIFEST_READ_FAILED", "로컬 공고 목록을 읽을 수 없습니다.") from exc
+    except ValidationError as exc:
+        raise NoticeInputError("INVALID_NOTICE_MANIFEST", "로컬 공고 목록의 형식 또는 식별자가 올바르지 않습니다.") from exc
+
+    by_id = {version.id: version for version in manifest.versions}
+    previous = by_id.get(request.fromVersionId)
+    current = by_id.get(request.toVersionId)
+    if previous is None or current is None:
+        raise NoticeInputError("NOTICE_VERSION_NOT_FOUND", "요청한 공고 버전을 찾을 수 없습니다.")
+    if previous.notice_number != current.notice_number or previous.version_number + 1 != current.version_number:
+        raise NoticeInputError("NON_CONSECUTIVE_NOTICE_VERSIONS", "동일한 공고의 연속된 두 저장 버전이 필요합니다.")
+
+    root = Path(document_root) if document_root is not None else manifest_file.parent
+    previous_snapshot, previous_attachments = _load_version(previous, root)
+    current_snapshot, current_attachments = _load_version(current, root)
+    return RevisionDocuments(
+        fromVersionId=previous.id,
+        toVersionId=current.id,
+        previous=previous_snapshot,
+        current=current_snapshot,
+        attachments=previous_attachments | current_attachments,
+    )

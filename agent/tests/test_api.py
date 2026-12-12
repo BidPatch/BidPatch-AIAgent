@@ -1,0 +1,222 @@
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from agent.api import ANALYSES_PATH, create_app
+from agent.contracts import DocumentReviewResult, InitialChecklistResult, RevisionResult
+from agent.job_store import JobStore
+
+
+REVISION = {"type": "REVISION", "fromVersionId": "nv_01", "toVersionId": "nv_02"}
+AUTH = {"Authorization": "Bearer test-service-token"}
+
+
+def headers(key):
+    return {**AUTH, "Idempotency-Key": key}
+
+
+def wait_for_status(client, location, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = client.get(location, headers=AUTH)
+        response.raise_for_status()
+        job = response.json()
+        if job["status"] in {expected, "FAILED", "SUCCEEDED"}:
+            if job["status"] != expected:
+                raise AssertionError(f"Expected {expected}, got {job}")
+            return job
+        time.sleep(0.01)
+    raise AssertionError(f"Analysis did not reach {expected}")
+
+
+def sample_revision():
+    return RevisionResult(
+        fromVersionId="nv_01",
+        toVersionId="nv_02",
+        changes=[],
+        checklistItems=[],
+        submissionUnits=[],
+    )
+
+
+class AnalysisApiTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.path = Path(temp_dir.name) / "jobs.sqlite3"
+
+    def create_app(self, **options):
+        return create_app(job_db=self.path, service_token="test-service-token", **options)
+
+    def test_background_execution_and_idempotency(self):
+        entered = Event()
+        release = Event()
+        executions = []
+
+        def run_job(request):
+            executions.append(request)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test did not release the worker")
+            return sample_revision()
+
+        request_headers = headers("analysis:revision:nv_02:1")
+        with TestClient(self.create_app(run_job=run_job)) as client:
+            try:
+                submitted = client.post(ANALYSES_PATH, json=REVISION, headers=request_headers)
+                self.assertEqual(submitted.status_code, 202)
+                accepted = submitted.json()
+                location = submitted.headers["Location"]
+                self.assertEqual(location, f"{ANALYSES_PATH}/{accepted['analysisId']}")
+                self.assertEqual(accepted["status"], "QUEUED")
+                self.assertTrue(entered.wait(2))
+
+                running = client.get(location, headers=AUTH).json()
+                self.assertEqual(running["status"], "RUNNING")
+                self.assertIsNone(running["result"])
+                self.assertIsNone(running["failure"])
+
+                replay = client.post(ANALYSES_PATH, json=dict(reversed(REVISION.items())), headers=request_headers)
+                self.assertEqual(replay.status_code, 202)
+                self.assertEqual(replay.json(), accepted)
+                conflict = client.post(ANALYSES_PATH, json={**REVISION, "fromVersionId": "nv_00"}, headers=request_headers)
+                self.assertEqual(conflict.status_code, 409)
+                self.assertEqual(conflict.json()["code"], "IDEMPOTENCY_CONFLICT")
+            finally:
+                release.set()
+
+            result = wait_for_status(client, location, "SUCCEEDED")
+            self.assertEqual(result["result"], sample_revision().model_dump(mode="json"))
+
+        with TestClient(self.create_app(run_job=run_job)) as restarted:
+            self.assertEqual(restarted.get(location, headers=AUTH).json(), result)
+            self.assertEqual(restarted.post(ANALYSES_PATH, json=REVISION, headers=request_headers).json(), accepted)
+        self.assertEqual(len(executions), 1)
+
+    def test_auth_and_request_shapes(self):
+        with TestClient(self.create_app()) as client:
+            self.assertEqual(client.post(ANALYSES_PATH, json=REVISION).status_code, 401)
+            self.assertEqual(client.post(ANALYSES_PATH, json=REVISION, headers=AUTH).status_code, 422)
+            self.assertEqual(client.get(f"{ANALYSES_PATH}/unknown").status_code, 401)
+            self.assertEqual(client.get(f"{ANALYSES_PATH}/unknown", headers=AUTH).status_code, 404)
+            invalid = {**REVISION, "previous": {"documents": []}}
+            self.assertEqual(client.post(ANALYSES_PATH, json=invalid, headers=headers("bad")).status_code, 422)
+
+    def test_other_work_types_have_distinct_result_contracts(self):
+        expected = {
+            "INITIAL_CHECKLIST": InitialChecklistResult(noticeVersionId="nv_01", checklistItems=[], submissionUnits=[]),
+            "DOCUMENT_REVIEW": DocumentReviewResult(reviewId="rev_02", items=[]),
+        }
+        with TestClient(self.create_app(run_job=lambda request: expected[request.type])) as client:
+            for request in (
+                {"type": "INITIAL_CHECKLIST", "noticeVersionId": "nv_01"},
+                {"type": "DOCUMENT_REVIEW", "reviewId": "rev_02"},
+            ):
+                work_type = request["type"]
+                accepted = client.post(ANALYSES_PATH, json=request, headers=headers(work_type))
+                self.assertEqual(accepted.status_code, 202)
+                result = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")
+                self.assertEqual(result["type"], work_type)
+                self.assertEqual(result["result"], expected[work_type].model_dump(mode="json"))
+
+    def test_queued_jobs_start_when_service_reopens(self):
+        store = JobStore(self.path)
+        store.initialize()
+        analysis_id, _ = store.enqueue("analysis:revision:nv_02:1", REVISION)
+        with TestClient(self.create_app(run_job=lambda _: sample_revision())) as client:
+            wait_for_status(client, f"{ANALYSES_PATH}/{analysis_id}", "SUCCEEDED")
+
+    def test_unconfigured_input_is_a_failed_job(self):
+        with TestClient(self.create_app()) as client:
+            request = {"type": "INITIAL_CHECKLIST", "noticeVersionId": "nv_01"}
+            accepted = client.post(ANALYSES_PATH, json=request, headers=headers("analysis:initial_checklist:nv_01:1"))
+            self.assertEqual(accepted.status_code, 202)
+            failed = wait_for_status(client, accepted.headers["Location"], "FAILED")
+            self.assertIsNone(failed["result"])
+            self.assertEqual(failed["failure"]["code"], "INPUT_SOURCE_NOT_CONFIGURED")
+            self.assertFalse(failed["failure"]["retryable"])
+
+    def test_revision_fixture_runs_through_the_document_tools(self):
+        fixture = Path(__file__).parents[1] / "examples" / "notice-change.json"
+
+        def make_agent(**options):
+            self.assertIs(options["response_format"], RevisionResult)
+            list_documents, read_document = options["tools"]
+
+            def invoke(_):
+                documents = list_documents()
+                self.assertEqual([doc["source"] for doc in documents], ["previous", "current"])
+                evidence = []
+                for document, version in zip(documents, ("nv_01", "nv_02"), strict=True):
+                    block = read_document(document["source"], document["document_id"])["blocks"][1]
+                    evidence.append({
+                        "noticeVersionId": version,
+                        "attachmentId": None,
+                        "location": block["locator"],
+                        "excerpt": block["text"],
+                    })
+                before, after = evidence
+                return {"structured_response": {
+                    "fromVersionId": "nv_01",
+                    "toVersionId": "nv_02",
+                    "changes": [{
+                        "category": "REQUIREMENT",
+                        "kind": "UPDATED",
+                        "summary": "개발 범위에 KWCAG 2.2 준수 요건이 명시됐다.",
+                        "beforeEvidence": [before],
+                        "afterEvidence": [after],
+                        "previousItemIds": [],
+                        "newItemPositions": [1],
+                    }],
+                    "checklistItems": [{
+                        "title": "웹 접근성 기준 준수",
+                        "applicability": "모든 사용자 화면",
+                        "requiredDocuments": [],
+                        "criteria": "KWCAG 2.2에 맞게 개발하고 결과 점검",
+                        "dueAt": None,
+                        "submissionMethod": None,
+                        "evidence": [after],
+                        "position": 1,
+                        "previousItemId": None,
+                    }],
+                    "submissionUnits": [],
+                }}
+
+            return SimpleNamespace(invoke=invoke)
+
+        configuration = {
+            "OPENAI_API_KEY": "test-key",
+            "BIDPATCH_NOTICE_MANIFEST": "",
+            "BIDPATCH_REVISION_FIXTURE": str(fixture),
+        }
+        with (
+            patch.dict(os.environ, configuration),
+            patch("deepagents.create_deep_agent", side_effect=make_agent) as create_agent,
+            patch("deepagents.register_harness_profile"),
+            patch("langchain_openai.ChatOpenAI"),
+            TestClient(self.create_app()) as client,
+        ):
+            accepted = client.post(ANALYSES_PATH, json=REVISION, headers=headers("analysis:revision:nv_02:1"))
+            self.assertEqual(accepted.status_code, 202)
+            response = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")["result"]
+            self.assertEqual(response["changes"][0]["newItemPositions"], [1])
+            self.assertIn("KWCAG 2.2", response["checklistItems"][0]["evidence"][0]["excerpt"])
+            self.assertEqual(response["submissionUnits"], [])
+            create_agent.assert_called_once()
+
+    def test_wrong_result_target_is_rejected(self):
+        def run_job(_):
+            return sample_revision().model_copy(update={"toVersionId": "nv_03"})
+
+        with TestClient(self.create_app(run_job=run_job)) as client:
+            accepted = client.post(ANALYSES_PATH, json=REVISION, headers=headers("analysis:revision:nv_02:1"))
+            failed = wait_for_status(client, accepted.headers["Location"], "FAILED")
+            self.assertIsNone(failed["result"])
+            self.assertEqual(failed["failure"]["code"], "ANALYSIS_FAILED")
