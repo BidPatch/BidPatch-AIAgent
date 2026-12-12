@@ -1,0 +1,64 @@
+{
+  "fromVersionId": "nv_01",
+  "toVersionId": "nv_02",
+  "attachments": {
+    "notice-000": null,
+    "notice-001": null
+  },
+  "previous": {
+    "notice_number": "DEMO-2026-001",
+    "revision": "000",
+    "documents": [
+      {
+        "document_id": "notice-000",
+        "name": "가상 공고문",
+        "blocks": [
+          {
+            "locator": "3. 제안서 제출",
+            "text": "제안서 제출 마감은 2026년 12월 15일 17:00입니다."
+          },
+          {
+            "locator": "4. 개발 범위",
+            "text": "사용자 화면의 웹 접근성을 점검해야 합니다."
+          }
+        ]
+      }
+    ]
+  },
+  "current": {
+    "notice_number": "DEMO-2026-001",
+    "revision": "001",
+    "documents": [
+      {
+        "document_id": "notice-001",
+        "name": "가상 정정공고문",
+        "blocks": [
+          {
+            "locator": "3. 제안서 제출",
+            "text": "제안서 제출 마감은 2026년 12월 18일 17:00입니다."
+          },
+          {
+            "locator": "4. 개발 범위",
+            "text": "모든 사용자 화면을 KWCAG 2.2에 맞게 개발하고 결과를 점검해야 합니다."
+          }
+        ]
+      }
+    ]
+  },
+  "submission": {
+    "notice_number": "DEMO-2026-001",
+    "revision": "000",
+    "documents": [
+      {
+        "document_id": "proposal-000",
+        "name": "가상 제출본",
+        "blocks": [
+          {
+            "locator": "3.2 UI 설계",
+            "text": "사용자 화면의 접근성을 점검합니다."
+          }
+        ]
+      }
+    ]
+  }
+}

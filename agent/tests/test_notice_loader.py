@@ -1,0 +1,178 @@
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+
+from docx import Document
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from agent.api import ANALYSES_PATH, create_app
+from agent.contracts import RevisionRequest, RevisionResult
+from agent.document_parser import DocumentParseError, parse_document
+from agent.notice_loader import NoticeInputError, load_revision_documents
+from test_api import AUTH, headers, wait_for_status
+
+
+def pdf_bytes():
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    page = writer.add_blank_page(width=200, height=200)
+    name = NameObject
+    font = DictionaryObject({name("/Subtype"): name("/Type1"), name("/BaseFont"): name("/Helvetica")})
+    page[name("/Resources")] = DictionaryObject({name("/Font"): DictionaryObject({name("/F1"): font})})
+    contents = DecodedStreamObject()
+    contents.set_data(b"BT /F1 12 Tf 20 160 Td (Submission deadline) Tj ET")
+    page.replace_contents(contents)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def docx_bytes():
+    document = Document()
+    document.add_paragraph("개발 범위")
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "SFR-009"
+    table.cell(0, 1).text = "웹 접근성 기준 준수"
+    document.add_paragraph("제안서 제출")
+    output = BytesIO()
+    document.save(output)
+    return output.getvalue()
+
+
+class NoticeLoaderTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "originals"
+        self.root.mkdir()
+        self.manifest = self.root.parent / "notices.json"
+        self.request = RevisionRequest(type="REVISION", fromVersionId="nv_01", toVersionId="nv_02")
+        self.body = self.write_file("body", "공고문.pdf", pdf_bytes())
+        self.attachment = self.write_file("rfp", "제안요청서.docx", docx_bytes())
+        self.versions = [
+            {
+                "id": f"nv_0{number}",
+                "notice_number": "DEMO-001",
+                "version_number": number,
+                "official_revision": "001",
+                "body": {**self.body},
+                "attachments": [{**self.attachment}] if number == 2 else [],
+            }
+            for number in (1, 2)
+        ]
+
+    def write_file(self, document_id, file_name, data):
+        # Storage keys can be extensionless while file names retain the original format.
+        (self.root / document_id).write_bytes(data)
+        return {
+            "id": document_id,
+            "file_name": file_name,
+            "storage_key": document_id,
+            "content_sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    def write_manifest(self):
+        self.manifest.write_text(json.dumps({"versions": self.versions}, ensure_ascii=False), encoding="utf-8")
+
+    def load(self):
+        self.write_manifest()
+        return load_revision_documents(self.request, manifest_path=self.manifest, document_root=self.root)
+
+    def test_pdf_and_docx_source_locations(self):
+        (page,) = parse_document(pdf_bytes(), "공고문.PDF")
+        self.assertEqual((page.locator, page.text), ("2쪽", "Submission deadline"))
+        blocks = parse_document(docx_bytes(), "제안요청서.docx")
+        self.assertEqual([block.locator for block in blocks], ["본문 문단 1", "표 1 1행", "본문 문단 2"])
+        self.assertEqual(blocks[1].text, "SFR-009 | 웹 접근성 기준 준수")
+
+    def test_checks_stored_versions_and_preserves_source_ids(self):
+        documents = self.load()
+        self.assertEqual(documents.previous.revision, documents.current.revision)
+        self.assertEqual(documents.attachments, {"nv_01/body": None, "nv_02/body": None, "nv_02/rfp": "rfp"})
+
+        self.versions[1]["official_revision"] = None
+        self.assertIsNone(self.load().current.revision)
+        self.versions[1]["version_number"] = 3
+        with self.assertRaises(NoticeInputError) as error:
+            self.load()
+        self.assertEqual(error.exception.code, "NON_CONSECUTIVE_NOTICE_VERSIONS")
+
+    def test_missing_tampered_and_unsupported_files_have_distinct_errors(self):
+        self.versions[1]["attachments"][0]["storage_key"] = "missing"
+        with self.assertRaises(NoticeInputError) as error:
+            self.load()
+        self.assertEqual(error.exception.code, "DOCUMENT_NOT_FOUND")
+
+        self.versions[1]["attachments"][0] = {**self.attachment, "file_name": "첨부.hwp"}
+        with self.assertRaises(NoticeInputError) as error:
+            self.load()
+        self.assertEqual(error.exception.code, "UNSUPPORTED_DOCUMENT_FORMAT")
+
+        self.versions[1]["attachments"][0] = self.attachment
+        (self.root / "rfp").write_bytes(b"changed")
+        with self.assertRaises(NoticeInputError) as error:
+            self.load()
+        self.assertEqual(error.exception.code, "DOCUMENT_HASH_MISMATCH")
+
+    def test_rejects_storage_keys_outside_document_root(self):
+        outside = self.root.parent / "outside"
+        outside.write_bytes(docx_bytes())
+        (self.root / "linked").symlink_to(outside)
+        for key in ("../outside", str(outside), "linked"):
+            with self.subTest(key=key), self.assertRaises(NoticeInputError) as error:
+                self.versions[1]["attachments"][0]["storage_key"] = key
+                self.load()
+            self.assertEqual(error.exception.code, "INVALID_DOCUMENT_STORAGE_KEY")
+
+    def test_empty_and_corrupt_content_yield_parse_errors(self):
+        empty = BytesIO()
+        Document().save(empty)
+        with self.assertRaises(DocumentParseError) as error:
+            parse_document(empty.getvalue(), "empty.docx")
+        self.assertEqual(error.exception.code, "DOCUMENT_TEXT_UNAVAILABLE")
+        with self.assertRaises(DocumentParseError) as error:
+            parse_document(b"damaged", "document.docx")
+        self.assertEqual(error.exception.code, "DOCUMENT_PARSE_FAILED")
+
+    def test_internal_api_loads_original_files_from_version_ids(self):
+        self.write_manifest()
+        configuration = {
+            "OPENAI_API_KEY": "test-key",
+            "BIDPATCH_NOTICE_MANIFEST": str(self.manifest),
+            "BIDPATCH_DOCUMENT_ROOT": str(self.root),
+        }
+
+        def analyze(documents, *, model_name):
+            self.assertEqual(documents.current.documents[0].blocks[0].locator, "2쪽")
+            self.assertIn("SFR-009", documents.current.documents[1].blocks[1].text)
+            return RevisionResult(
+                fromVersionId=documents.fromVersionId,
+                toVersionId=documents.toVersionId,
+                changes=[],
+                checklistItems=[],
+                submissionUnits=[],
+            )
+
+        app = create_app(job_db=self.root.parent / "jobs.sqlite3", service_token=AUTH["Authorization"].split()[1])
+        with (
+            patch.dict(os.environ, configuration),
+            patch("agent.api.analyze_revision_documents", side_effect=analyze),
+            TestClient(app) as client,
+        ):
+            accepted = client.post(ANALYSES_PATH, json=self.request.model_dump(), headers=headers("analysis:revision:nv_02:1"))
+            self.assertEqual(accepted.status_code, 202)
+            result = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")["result"]
+            self.assertEqual(result["toVersionId"], "nv_02")
+
+            self.versions[1]["attachments"][0]["storage_key"] = "missing"
+            self.write_manifest()
+            accepted = client.post(ANALYSES_PATH, json=self.request.model_dump(), headers=headers("analysis:revision:nv_02:2"))
+            failure = wait_for_status(client, accepted.headers["Location"], "FAILED")["failure"]
+            self.assertEqual(failure["code"], "DOCUMENT_NOT_FOUND")
