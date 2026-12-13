@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Literal, Self
 
@@ -12,6 +13,10 @@ from .prompts import SYSTEM_PROMPT, build_request_prompt
 
 Source = Literal["previous", "current", "submission"]
 DEFAULT_MODEL = "gpt-6.2-astra"
+MAX_BLOCK_CHARS = 4_000
+# Keep each tool response below Deep Agents' large-result offload threshold.
+MAX_PAGE_BLOCKS_JSON_CHARS = 32_000
+MAX_BLOCKS_PER_PAGE = 30
 
 
 class DocumentBlock(BaseModel):
@@ -32,6 +37,58 @@ class Document(BaseModel):
         if len({block.locator for block in self.blocks}) != len(self.blocks):
             raise ValueError("한 문서 안에서 원문 위치는 고유해야 합니다.")
         return self
+
+
+def prepare_document_for_reading(document: Document) -> Document:
+    reserved_locators = {block.locator for block in document.blocks}
+    blocks = []
+    for block in document.blocks:
+        if len(block.text) <= MAX_BLOCK_CHARS:
+            blocks.append(block)
+            continue
+
+        start = 0
+        part = 1
+        while start < len(block.text):
+            end = min(start + MAX_BLOCK_CHARS, len(block.text))
+            if end < len(block.text):
+                boundary_start = start + MAX_BLOCK_CHARS // 2
+                word_boundary = max(
+                    block.text.rfind(" ", boundary_start, end),
+                    block.text.rfind("\n", boundary_start, end),
+                )
+                if word_boundary != -1:
+                    end = word_boundary + 1
+            text = block.text[start:end]
+            start = end
+            if not text.strip():
+                continue
+
+            locator = f"{block.locator} · 구간 {part}"
+            while locator in reserved_locators:
+                locator += " · 분할"
+            reserved_locators.add(locator)
+            blocks.append(block.model_copy(update={"locator": locator, "text": text}))
+            part += 1
+
+    return document.model_copy(update={"blocks": blocks})
+
+
+def read_document_page(blocks: list[DocumentBlock], start_block: int) -> tuple[list[DocumentBlock], int | None]:
+    page = []
+    json_chars = 2
+    start = start_block - 1
+    for block in blocks[start : start + MAX_BLOCKS_PER_PAGE]:
+        block_chars = len(json.dumps(block.model_dump(), ensure_ascii=False)) + 2
+        if json_chars + block_chars > MAX_PAGE_BLOCKS_JSON_CHARS:
+            break
+        page.append(block)
+        json_chars += block_chars
+
+    if not page:
+        raise ValueError("문서 위치와 본문을 도구 응답에 담을 수 없습니다.")
+    stop = start + len(page)
+    return page, stop + 1 if stop < len(blocks) else None
 
 
 class Snapshot(BaseModel):
@@ -86,7 +143,7 @@ class DocumentReader:
         for source, snapshot in snapshots.items():
             if snapshot is not None:
                 for document in snapshot.documents:
-                    self.documents[source, document.document_id] = document
+                    self.documents[source, document.document_id] = prepare_document_for_reading(document)
         self.read_locations: set[tuple[Source, str, str]] = set()
 
     def list_documents(self) -> list[dict]:
@@ -106,8 +163,7 @@ class DocumentReader:
         document = self.documents.get((source, document_id))
         if document is None or not 1 <= start_block <= len(document.blocks):
             return {"error": "문서 목록에서 문서 ID와 읽기 시작 위치를 확인해 주세요."}
-        stop = min(start_block + 29, len(document.blocks))
-        blocks = document.blocks[start_block - 1 : stop]
+        blocks, next_block = read_document_page(document.blocks, start_block)
         self.read_locations.update((source, document_id, block.locator) for block in blocks)
         return {
             "source": source,
@@ -115,7 +171,7 @@ class DocumentReader:
             "name": document.name,
             "source_url": document.source_url,
             "blocks": [block.model_dump() for block in blocks],
-            "next_block": stop + 1 if stop < len(document.blocks) else None,
+            "next_block": next_block,
         }
 
     def validate_evidence(self, result: AnalysisResult) -> None:

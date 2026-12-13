@@ -19,9 +19,13 @@ from agent.notice_loader import NoticeInputError, load_revision_documents
 from test_api import AUTH, headers, wait_for_status
 
 
-def pdf_bytes():
+def pdf_bytes(*, first_page_contents=None):
     writer = PdfWriter()
-    writer.add_blank_page(width=200, height=200)
+    first = writer.add_blank_page(width=200, height=200)
+    if first_page_contents is not None:
+        graphics = DecodedStreamObject()
+        graphics.set_data(first_page_contents)
+        first.replace_contents(graphics)
     page = writer.add_blank_page(width=200, height=200)
     name = NameObject
     font = DictionaryObject({name("/Subtype"): name("/Type1"), name("/BaseFont"): name("/Helvetica")})
@@ -91,6 +95,22 @@ class NoticeLoaderTests(unittest.TestCase):
         blocks = parse_document(docx_bytes(), "제안요청서.docx")
         self.assertEqual([block.locator for block in blocks], ["본문 문단 1", "표 1 1행", "본문 문단 2"])
         self.assertEqual(blocks[1].text, "SFR-009 | 웹 접근성 기준 준수")
+
+    def test_review_pdf_rejects_unreadable_content_pages_but_accepts_blank_pages(self):
+        (page,) = parse_document(pdf_bytes(), "proof.pdf", require_pdf_text_on_content_pages=True)
+        self.assertEqual(page.locator, "2쪽")
+
+        mixed = pdf_bytes(first_page_contents=b"20 20 80 80 re f")
+        self.assertEqual(len(parse_document(mixed, "notice.pdf")), 1)
+        with self.assertRaises(DocumentParseError) as error:
+            parse_document(mixed, "proof.pdf", require_pdf_text_on_content_pages=True)
+        self.assertEqual(error.exception.code, "DOCUMENT_TEXT_UNAVAILABLE")
+        self.assertIn("1쪽", str(error.exception))
+
+    def test_review_pdf_accepts_blank_pages_with_only_graphics_state(self):
+        data = pdf_bytes(first_page_contents=b"q 1 0 0 1 10 10 cm Q")
+        (page,) = parse_document(data, "proof.pdf", require_pdf_text_on_content_pages=True)
+        self.assertEqual(page.locator, "2쪽")
 
     def test_checks_stored_versions_and_preserves_source_ids(self):
         documents = self.load()

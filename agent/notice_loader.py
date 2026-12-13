@@ -71,7 +71,8 @@ class RevisionDocuments(BaseModel):
     attachments: dict[str, str | None]
 
 
-def _read_original(document_root: Path, file: NoticeFile) -> bytes:
+def read_original(document_root: Path, file: NoticeFile) -> bytes:
+    """Read a stored file within the configured root and verify its hash when present."""
     key = PurePosixPath(file.storage_key)
     if key.is_absolute() or not key.parts or ".." in key.parts or "\\" in file.storage_key or "\0" in file.storage_key:
         raise NoticeInputError("INVALID_DOCUMENT_STORAGE_KEY", f"{file.file_name}의 저장 키가 올바르지 않습니다.")
@@ -96,7 +97,7 @@ def _load_version(version: NoticeVersion, document_root: Path) -> tuple[Snapshot
     documents: list[Document] = []
     attachment_ids: dict[str, str | None] = {}
     for file in (version.body, *version.attachments):
-        data = _read_original(document_root, file)
+        data = read_original(document_root, file)
         try:
             blocks = parse_document(data, file.file_name)
         except DocumentParseError as exc:
