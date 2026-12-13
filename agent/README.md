@@ -1,6 +1,6 @@
-# BidPatch 정정공고 분석
+# BidPatch 공고 정정 및 서류 검토
 
-FastAPI는 Spring에서 ID 기반 분석 요청을 접수하고 결과 조회를 제공합니다. `REVISION`은 로컬 원문 목록에서 지정된 공고 두 버전을 조회해 PDF·DOCX 원문을 읽고, 변경점·최신 제출 체크리스트·제출 단위를 생성합니다.
+FastAPI는 Spring에서 ID 기반 분석 요청을 접수하고 결과 조회를 제공합니다. `REVISION`은 지정된 두 공고 버전의 변경을 찾습니다. `DOCUMENT_REVIEW`는 검토에 고정된 체크리스트와 업로드 문서를 대조해 요건별 판정과 근거를 반환합니다.
 
 ## Spring 내부 API 실행
 
@@ -46,7 +46,23 @@ curl 'http://127.0.0.1:8000/internal/v1/analyses/<analysisId>' \
 
 PDF는 페이지별 텍스트를, DOCX는 본문 문단과 표 행을 위치와 함께 추출합니다. 파일 누락·해시 불일치·미지원 형식·추출 가능한 본문이 없는 경우 작업을 `FAILED`로 기록합니다. OCR과 HWP/HWPX는 현재 지원 범위 밖입니다.
 
-실제 공유 DB·파일 저장소 연동은 팀의 저장 경로 계약에 맞춰 붙일 단계입니다. `INITIAL_CHECKLIST`와 `DOCUMENT_REVIEW`는 현재 접수·조회 형식까지 제공하며, 로컬 실행 시 입력이 연결되기 전에는 `INPUT_SOURCE_NOT_CONFIGURED`가 반환됩니다.
+실제 공유 DB·파일 저장소 연동은 팀의 저장 경로 계약에 맞춰 붙일 단계입니다. `INITIAL_CHECKLIST`는 접수·조회 형식을 제공하며, 실행 입력을 연결하기 전에는 `INPUT_SOURCE_NOT_CONFIGURED`가 반환됩니다.
+
+## 업로드 서류 검토
+
+로컬 검토 목록을 `BIDPATCH_REVIEW_MANIFEST`로 지정합니다. `reviews` 배열의 각 항목에는 검토 `id`, 기준 `checklist`, 검토에 고정된 `documents` 배열을 넣습니다. `checklist`에는 `id`, `noticeVersionId`, `status: READY`, `items`가 필요합니다. `items`는 제출 체크리스트 항목에 `id`가 붙은 형식입니다. 각 문서에는 원래 `id`, `file_name`, `storage_key`를 지정하고, 사용 가능한 경우 `content_sha256`을 넣을 수 있습니다. 파일은 `BIDPATCH_DOCUMENT_ROOT` 또는 검토 목록 파일의 상위 디렉터리를 기준으로 찾습니다. [테스트용 검토 목록 예시](tests/test_document_review.py)
+
+설정을 마친 뒤 기존 접수 API에 검토 ID를 보냅니다. `reviewId`는 목록에 기록된 검토 ID로 바꿉니다. 접수 응답의 `Location`으로 결과를 조회합니다.
+
+```sh
+curl -i http://127.0.0.1:8000/internal/v1/analyses \
+  -H "Authorization: Bearer $BIDPATCH_AGENT_SERVICE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: analysis:document_review:rev_02:1' \
+  -d '{"type":"DOCUMENT_REVIEW","reviewId":"rev_02"}'
+```
+
+지정된 파일 중 하나라도 읽을 수 없으면 검토 작업은 `FAILED`가 되고, 실패한 파일과 재업로드 사유가 표시됩니다. 공고의 조건이 적용되지 않는다는 근거가 서류에 있으면 해당 항목을 `SATISFIED`로 표시하고 이유를 설명합니다. 적용 여부가 불명확한 요건은 `NEEDS_CONFIRMATION`으로 둡니다.
 
 ## 기존 로컬 분석과 테스트
 

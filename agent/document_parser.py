@@ -6,6 +6,12 @@ from pathlib import Path
 from .analysis import DocumentBlock
 
 
+_PDF_PAINT_OPERATORS = frozenset({
+    b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"sh",
+    b"Do", b"INLINE IMAGE", b"Tj", b"TJ", b"'", b'"',
+})
+
+
 class DocumentParseError(ValueError):
     """A document cannot provide usable text for analysis."""
 
@@ -14,7 +20,9 @@ class DocumentParseError(ValueError):
         self.code = code
 
 
-def parse_document(data: bytes, file_name: str) -> list[DocumentBlock]:
+def parse_document(
+    data: bytes, file_name: str, *, require_pdf_text_on_content_pages: bool = False
+) -> list[DocumentBlock]:
     """Extract PDF page text or DOCX body paragraphs and table rows."""
     suffix = Path(file_name).suffix.lower()
     if suffix not in {".pdf", ".docx"}:
@@ -22,7 +30,7 @@ def parse_document(data: bytes, file_name: str) -> list[DocumentBlock]:
 
     try:
         content = BytesIO(data)
-        blocks = _parse_pdf(content) if suffix == ".pdf" else _parse_docx(content)
+        blocks = _parse_pdf(content, require_pdf_text_on_content_pages) if suffix == ".pdf" else _parse_docx(content)
     except DocumentParseError:
         raise
     except ImportError as exc:
@@ -35,7 +43,7 @@ def parse_document(data: bytes, file_name: str) -> list[DocumentBlock]:
     return blocks
 
 
-def _parse_pdf(content: BytesIO) -> list[DocumentBlock]:
+def _parse_pdf(content: BytesIO, require_text_on_content_pages: bool) -> list[DocumentBlock]:
     from pypdf import PdfReader
 
     reader = PdfReader(content)
@@ -47,6 +55,15 @@ def _parse_pdf(content: BytesIO) -> list[DocumentBlock]:
         page_text = page.extract_text().strip()
         if page_text:
             blocks.append(DocumentBlock(locator=f"{number}쪽", text=page_text))
+        elif require_text_on_content_pages:
+            page_contents = page.get_contents()
+            if page_contents is not None and any(
+                operator in _PDF_PAINT_OPERATORS for _, operator in page_contents.operations
+            ):
+                raise DocumentParseError(
+                    "DOCUMENT_TEXT_UNAVAILABLE",
+                    f"PDF {number}쪽의 내용을 텍스트로 읽을 수 없습니다.",
+                )
     return blocks
 
 

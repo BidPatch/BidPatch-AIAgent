@@ -24,10 +24,13 @@ from .contracts import (
     AnalysisJobRequest,
     AnalysisJobResult,
     AnalysisJobStatus,
+    DocumentReviewRequest,
     RevisionRequest,
 )
 from .job_store import IdempotencyConflict, JobStore
 from .notice_loader import NoticeInputError, load_revision_documents
+from .review import analyze_document_review
+from .review_loader import ReviewInputError, load_review_input
 from .revision import RevisionInputError, analyze_revision, analyze_revision_documents
 
 
@@ -44,20 +47,35 @@ class AnalysisJobError(Exception):
         self.failure = AnalysisFailure(code=code, detail=detail, retryable=False)
 
 
+def configured_model() -> str:
+    if not os.environ.get("OPENAI_API_KEY"):
+        raise AnalysisJobError("MODEL_NOT_CONFIGURED", "분석 서비스의 OpenAI API 키를 설정해 주세요.")
+    return os.environ.get("BIDPATCH_MODEL", DEFAULT_MODEL)
+
+
 def run_local_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
+    document_root = os.environ.get("BIDPATCH_DOCUMENT_ROOT") or None
+    if isinstance(request, DocumentReviewRequest):
+        review_manifest_path = os.environ.get("BIDPATCH_REVIEW_MANIFEST")
+        if not review_manifest_path:
+            raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "서류 검토용 입력이 설정되지 않았습니다.")
+        try:
+            inputs = load_review_input(request, manifest_path=review_manifest_path, document_root=document_root)
+        except ReviewInputError as exc:
+            raise AnalysisJobError(exc.code, str(exc)) from exc
+        return analyze_document_review(inputs, model_name=configured_model())
+
     manifest_path = os.environ.get("BIDPATCH_NOTICE_MANIFEST")
     fixture_path = os.environ.get("BIDPATCH_REVISION_FIXTURE")
     if not isinstance(request, RevisionRequest) or not (manifest_path or fixture_path):
         raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "이 분석 유형의 입력 연결이 준비되지 않았습니다.")
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise AnalysisJobError("MODEL_NOT_CONFIGURED", "분석 서비스의 OpenAI API 키를 설정해 주세요.")
-    model_name = os.environ.get("BIDPATCH_MODEL", DEFAULT_MODEL)
+    model_name = configured_model()
     if manifest_path:
         try:
             documents = load_revision_documents(
                 request,
                 manifest_path=manifest_path,
-                document_root=os.environ.get("BIDPATCH_DOCUMENT_ROOT") or None,
+                document_root=document_root,
             )
         except NoticeInputError as exc:
             raise AnalysisJobError(exc.code, str(exc)) from exc

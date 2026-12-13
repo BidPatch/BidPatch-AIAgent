@@ -1,0 +1,280 @@
+import json
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from docx import Document
+from fastapi.testclient import TestClient
+
+from agent.api import ANALYSES_PATH, create_app
+from agent.contracts import DocumentReviewResult
+from test_api import AUTH, headers, wait_for_status
+
+
+NOTICE_EVIDENCE = {
+    "noticeVersionId": "nv_02",
+    "attachmentId": "att_requirements",
+    "location": "3쪽",
+    "excerpt": "유사 사업 실적증명서 2건을 제출해야 합니다.",
+}
+
+
+class DocumentReviewTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.documents = self.directory / "documents"
+        self.documents.mkdir()
+        self.manifest = self.directory / "review-manifest.json"
+
+        checklist_item = {
+            "id": "cli_proof",
+            "title": "유사 사업 실적증명서",
+            "applicability": None,
+            "requiredDocuments": ["실적증명서"],
+            "criteria": "유사 사업 실적 2건",
+            "dueAt": None,
+            "submissionMethod": None,
+            "evidence": [NOTICE_EVIDENCE],
+            "position": 1,
+            "previousItemId": None,
+        }
+        self.checklist = {
+            "id": "cl_demo",
+            "noticeVersionId": "nv_02",
+            "status": "READY",
+            "items": [checklist_item],
+        }
+        self.reviews = [
+            {
+                "id": f"rev_{count}",
+                "checklist": self.checklist,
+                "documents": [self._write_proof(count)],
+            }
+            for count in (1, 2)
+        ]
+
+    def _write_proof(self, count):
+        file_name = f"proof-{count}.docx"
+        document = Document()
+        document.add_paragraph(f"유사 사업 수행 실적 {count}건")
+        document.save(self.documents / file_name)
+        return {"id": f"doc_{count}", "file_name": file_name, "storage_key": file_name}
+
+    @contextmanager
+    def _client(self, make_agent):
+        self.manifest.write_text(json.dumps({"reviews": self.reviews}, ensure_ascii=False), encoding="utf-8")
+        configuration = {
+            "OPENAI_API_KEY": "test-key",
+            "BIDPATCH_REVIEW_MANIFEST": str(self.manifest),
+            "BIDPATCH_DOCUMENT_ROOT": str(self.documents),
+        }
+        app = create_app(job_db=self.directory / "jobs.sqlite3", service_token=AUTH["Authorization"].split()[1])
+        with (
+            patch.dict(os.environ, configuration),
+            patch("deepagents.create_deep_agent", side_effect=make_agent) as create_agent,
+            patch("deepagents.register_harness_profile"),
+            patch("langchain_openai.ChatOpenAI"),
+            TestClient(app) as client,
+        ):
+            yield client, create_agent
+
+    def _submit(self, client, review_id, *, attempt=1):
+        accepted = client.post(
+            ANALYSES_PATH,
+            json={"type": "DOCUMENT_REVIEW", "reviewId": review_id},
+            headers=headers(f"analysis:document_review:{review_id}:{attempt}"),
+        )
+        self.assertEqual(accepted.status_code, 202)
+        self.assertEqual(accepted.json()["status"], "QUEUED")
+        return accepted
+
+    def _agent(self, evidence_changes=None):
+        def make_agent(**options):
+            self.assertIs(options["response_format"], DocumentReviewResult)
+            tools = {tool.__name__: tool for tool in options["tools"]}
+
+            def invoke(_):
+                (checklist_item,) = tools["list_checklist_items"]()
+                (document,) = tools["list_documents"]()
+                document_id = document["document_id"]
+                source = tools["read_document"](document_id)
+                (block,) = source["blocks"]
+                count = int(document_id.split("_")[1])
+                self.assertEqual(block["text"], f"유사 사업 수행 실적 {count}건")
+                document_evidence = {
+                    "documentId": document_id,
+                    "location": block["locator"],
+                    "excerpt": block["text"],
+                }
+                document_evidence.update(evidence_changes or {})
+                return {"structured_response": {
+                    "reviewId": f"rev_{count}",
+                    "items": [{
+                        "checklistItemId": checklist_item["id"],
+                        "status": "SATISFIED" if count == 2 else "NEEDS_UPDATE",
+                        "reason": f"지정된 파일에서 실적증명서 {count}건을 확인했습니다.",
+                        "nextAction": None if count == 2 else "실적증명서 1건을 더 올려 주세요.",
+                        "noticeEvidence": [],
+                        "documentEvidence": [document_evidence],
+                    }],
+                }}
+
+            return SimpleNamespace(invoke=invoke)
+
+        return make_agent
+
+    def test_reviews_read_their_fixed_upload_and_return_grounded_results(self):
+        with self._client(self._agent()) as (client, create_agent):
+            for count, expected in ((1, "NEEDS_UPDATE"), (2, "SATISFIED")):
+                with self.subTest(review_id=f"rev_{count}"):
+                    accepted = self._submit(client, f"rev_{count}")
+                    job = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")
+                    self.assertEqual(job["type"], "DOCUMENT_REVIEW")
+                    self.assertIsNone(job["failure"])
+                    self.assertEqual(job["result"]["reviewId"], f"rev_{count}")
+                    (item,) = job["result"]["items"]
+                    self.assertEqual(item["checklistItemId"], "cli_proof")
+                    self.assertEqual(item["status"], expected)
+                    self.assertEqual(item["noticeEvidence"], [NOTICE_EVIDENCE])
+                    self.assertEqual(item["documentEvidence"], [{
+                        "documentId": f"doc_{count}",
+                        "location": "본문 문단 1",
+                        "excerpt": f"유사 사업 수행 실적 {count}건",
+                    }])
+                    replay = self._submit(client, f"rev_{count}")
+                    self.assertEqual(replay.json()["analysisId"], accepted.json()["analysisId"])
+            self.assertEqual(create_agent.call_count, 2)
+
+    def test_confirmed_inapplicable_requirement_is_satisfied_with_document_evidence(self):
+        proof = Document()
+        proof.add_paragraph("본 사업은 단독 입찰로 참여합니다.")
+        proof.save(self.documents / "proof-1.docx")
+        agreement_evidence = {
+            **NOTICE_EVIDENCE,
+            "excerpt": "공동수급으로 참여하는 입찰자는 공동수급협정서를 제출해야 합니다.",
+        }
+        self.checklist["items"][0].update({
+            "id": "cli_agreement",
+            "title": "공동수급협정서",
+            "applicability": "공동수급으로 참여하는 입찰자",
+            "requiredDocuments": ["공동수급협정서"],
+            "criteria": "공동수급으로 참여하면 공동수급협정서 제출",
+            "evidence": [agreement_evidence],
+        })
+
+        def make_agent(**options):
+            self.assertRegex(options["system_prompt"], r"적용되지[^\n]*SATISFIED")
+            tools = {tool.__name__: tool for tool in options["tools"]}
+
+            def invoke(_):
+                (checklist_item,) = tools["list_checklist_items"]()
+                self.assertEqual(checklist_item["applicability"], "공동수급으로 참여하는 입찰자")
+                (document,) = tools["list_documents"]()
+                (block,) = tools["read_document"](document["document_id"])["blocks"]
+                self.assertIn("단독 입찰", block["text"])
+                return {"structured_response": {
+                    "reviewId": "rev_1",
+                    "items": [{
+                        "checklistItemId": checklist_item["id"],
+                        "status": "SATISFIED",
+                        "reason": "단독 입찰로 참여하므로 공동수급협정서 제출 대상이 아닙니다.",
+                        "nextAction": None,
+                        "noticeEvidence": [],
+                        "documentEvidence": [{
+                            "documentId": document["document_id"],
+                            "location": block["locator"],
+                            "excerpt": "단독 입찰",
+                        }],
+                    }],
+                }}
+
+            return SimpleNamespace(invoke=invoke)
+
+        with self._client(make_agent) as (client, _):
+            accepted = self._submit(client, "rev_1")
+            job = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")
+            (finding,) = job["result"]["items"]
+            self.assertEqual(finding["status"], "SATISFIED")
+            self.assertIn("제출 대상이 아닙니다", finding["reason"])
+            self.assertIsNone(finding["nextAction"])
+            self.assertEqual(finding["noticeEvidence"], [agreement_evidence])
+            self.assertEqual(finding["documentEvidence"], [{
+                "documentId": "doc_1",
+                "location": "본문 문단 1",
+                "excerpt": "단독 입찰",
+            }])
+
+    def test_rejects_invented_excerpts_and_other_reviews_documents(self):
+        for attempt, evidence_changes in enumerate((
+            {"excerpt": "유사 사업 수행 실적 999건"},
+            {"documentId": "doc_2"},
+        ), start=1):
+            with self.subTest(evidence_changes=evidence_changes), self._client(self._agent(evidence_changes)) as (client, _):
+                accepted = self._submit(client, "rev_1", attempt=attempt)
+                job = wait_for_status(client, accepted.headers["Location"], "FAILED")
+                self.assertIsNone(job["result"])
+                self.assertIsNotNone(job["failure"])
+
+    def test_missing_snapshot_file_fails_before_model_is_called(self):
+        (self.documents / "proof-1.docx").unlink()
+        with self._client(self._agent()) as (client, create_agent):
+            accepted = self._submit(client, "rev_1")
+            job = wait_for_status(client, accepted.headers["Location"], "FAILED")
+            self.assertIsNone(job["result"])
+            self.assertEqual(job["failure"]["code"], "DOCUMENT_NOT_FOUND")
+            create_agent.assert_not_called()
+
+    def test_unreadable_document_fails_the_whole_review_and_names_the_file(self):
+        file_name = "첨부실적증명서.hwp"
+        (self.documents / file_name).write_bytes(b"unsupported document")
+        self.reviews[0]["documents"].append({
+            "id": "doc_unsupported",
+            "file_name": file_name,
+            "storage_key": file_name,
+        })
+
+        with self._client(self._agent()) as (client, create_agent):
+            accepted = self._submit(client, "rev_1")
+            job = wait_for_status(client, accepted.headers["Location"], "FAILED")
+            self.assertIsNone(job["result"])
+            self.assertEqual(job["failure"]["code"], "UNSUPPORTED_DOCUMENT_FORMAT")
+            self.assertIn(file_name, job["failure"]["detail"])
+            self.assertIn("다시 업로드", job["failure"]["detail"])
+            create_agent.assert_not_called()
+
+    def test_rejects_missing_judgment_when_a_pinned_document_was_not_read(self):
+        self.reviews[0]["documents"].extend(self.reviews[1]["documents"])
+
+        def make_agent(**options):
+            tools = {tool.__name__: tool for tool in options["tools"]}
+
+            def invoke(_):
+                (checklist_item,) = tools["list_checklist_items"]()
+                first, _second = tools["list_documents"]()
+                tools["read_document"](first["document_id"])
+                return {"structured_response": {
+                    "reviewId": "rev_1",
+                    "items": [{
+                        "checklistItemId": checklist_item["id"],
+                        "status": "MISSING",
+                        "reason": "실적증명서를 확인할 수 없습니다.",
+                        "nextAction": "실적증명서를 확인해 주세요.",
+                        "noticeEvidence": [],
+                        "documentEvidence": [],
+                    }],
+                }}
+
+            return SimpleNamespace(invoke=invoke)
+
+        with self._client(make_agent) as (client, create_agent):
+            accepted = self._submit(client, "rev_1")
+            job = wait_for_status(client, accepted.headers["Location"], "FAILED")
+            self.assertIsNone(job["result"])
+            self.assertEqual(job["failure"]["code"], "ANALYSIS_FAILED")
+            create_agent.assert_called_once()
