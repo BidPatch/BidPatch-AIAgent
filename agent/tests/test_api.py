@@ -1,7 +1,12 @@
 import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -9,7 +14,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from agent.api import ANALYSES_PATH, create_app
+from agent.api import ANALYSES_PATH, AnalysisJobError, create_app
 from agent.contracts import DocumentReviewResult, InitialChecklistResult, RevisionResult
 from agent.job_store import JobStore
 
@@ -133,8 +138,124 @@ class AnalysisApiTests(unittest.TestCase):
         with TestClient(self.create_app(run_job=lambda _: sample_revision())) as client:
             wait_for_status(client, f"{ANALYSES_PATH}/{analysis_id}", "SUCCEEDED")
 
+    def test_interrupted_worker_requires_new_attempt_after_restart(self):
+        store = JobStore(self.path)
+        store.initialize()
+        first_key = "analysis:revision:nv_02:1"
+        interrupted_id, _ = store.enqueue(first_key, REVISION)
+        interrupted_url = f"{ANALYSES_PATH}/{interrupted_id}"
+        child = textwrap.dedent("""\
+            import sys
+            from threading import Event
+
+            from fastapi.testclient import TestClient
+
+            from agent.api import create_app
+
+            stop = Event()
+            app = create_app(job_db=sys.argv[1], run_job=lambda _: stop.wait())
+            with TestClient(app):
+                stop.wait()
+            """)
+
+        with subprocess.Popen(
+            [sys.executable, "-c", child, str(self.path)],
+            cwd=Path(__file__).resolve().parents[2],
+        ) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while store.get(interrupted_id)["status"] != "RUNNING":
+                    self.assertIsNone(process.poll(), "Worker exited before claiming its job.")
+                    self.assertLess(time.monotonic(), deadline, "Worker did not claim its job.")
+                    time.sleep(0.01)
+
+                with self.assertRaisesRegex(RuntimeError, "already owns the database"):
+                    with TestClient(self.create_app()):
+                        self.fail("A second worker started on the same database.")
+                self.assertEqual(store.get(interrupted_id)["status"], "RUNNING")
+            finally:
+                process.kill()
+                process.wait(timeout=5)
+
+        executions = []
+
+        def run_job(request):
+            executions.append(request)
+            return sample_revision()
+
+        with TestClient(self.create_app(run_job=run_job)) as client:
+            failed = wait_for_status(client, interrupted_url, "FAILED")
+            self.assertIsNone(failed["result"])
+            self.assertEqual(failed["failure"]["code"], "ANALYSIS_INTERRUPTED")
+            self.assertTrue(failed["failure"]["retryable"])
+
+            repeated = client.post(ANALYSES_PATH, json=REVISION, headers=headers(first_key))
+            self.assertEqual(repeated.headers["Location"], interrupted_url)
+            self.assertEqual(client.get(interrupted_url, headers=AUTH).json(), failed)
+
+            retry = client.post(ANALYSES_PATH, json=REVISION, headers=headers("analysis:revision:nv_02:2"))
+            self.assertEqual(retry.status_code, 202)
+            retry_url = retry.headers["Location"]
+            self.assertNotEqual(retry_url, interrupted_url)
+            wait_for_status(client, retry_url, "SUCCEEDED")
+
+        with TestClient(self.create_app(run_job=run_job)) as restarted:
+            self.assertEqual(restarted.get(interrupted_url, headers=AUTH).json(), failed)
+            self.assertEqual(restarted.get(retry_url, headers=AUTH).json()["status"], "SUCCEEDED")
+        self.assertEqual(len(executions), 1)
+
+    def test_retries_terminal_write_without_rerunning_analysis(self):
+        connect = sqlite3.connect
+
+        def connect_with_short_timeout(path):
+            return connect(path, timeout=0.02)
+
+        for expected_status in ("SUCCEEDED", "FAILED"):
+            with self.subTest(expected_status=expected_status):
+                entered, ready, retry_waiting, database_released = Event(), Event(), Event(), Event()
+                executions = []
+
+                def run_job(request):
+                    executions.append(request)
+                    entered.set()
+                    if not ready.wait(5):
+                        raise TimeoutError("The test did not release the analysis.")
+                    if expected_status == "FAILED":
+                        raise AnalysisJobError("INPUT_FAILED", "예제 입력을 읽을 수 없습니다.")
+                    return sample_revision()
+
+                def wait_for_lock_release(_):
+                    retry_waiting.set()
+                    if not database_released.wait(5):
+                        raise TimeoutError("The test did not release the SQLite lock.")
+
+                with (
+                    patch("agent.job_store.sqlite3.connect", side_effect=connect_with_short_timeout),
+                    patch("agent.job_store.sleep", side_effect=wait_for_lock_release) as retry_delay,
+                    TestClient(self.create_app(run_job=run_job)) as client,
+                ):
+                    receipt = client.post(ANALYSES_PATH, json=REVISION, headers=headers(expected_status))
+                    self.assertEqual(receipt.status_code, 202)
+                    self.assertTrue(entered.wait(5))
+                    with closing(connect(self.path)) as connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        try:
+                            ready.set()
+                            self.assertTrue(retry_waiting.wait(5), "Terminal status write was not retried.")
+                        finally:
+                            connection.rollback()
+                            database_released.set()
+
+                    persisted = wait_for_status(client, receipt.headers["Location"], expected_status)
+                    retry_delay.assert_called_once()
+                    self.assertEqual(len(executions), 1)
+                    if expected_status == "SUCCEEDED":
+                        self.assertEqual(persisted["result"], sample_revision().model_dump(mode="json"))
+                    else:
+                        self.assertEqual(persisted["failure"]["code"], "INPUT_FAILED")
+
     def test_unconfigured_input_is_a_failed_job(self):
-        with TestClient(self.create_app()) as client:
+        with patch.dict(os.environ, {"BIDPATCH_NOTICE_MANIFEST": ""}), TestClient(self.create_app()) as client:
             request = {"type": "INITIAL_CHECKLIST", "noticeVersionId": "nv_01"}
             accepted = client.post(ANALYSES_PATH, json=request, headers=headers("analysis:initial_checklist:nv_01:1"))
             self.assertEqual(accepted.status_code, 202)
@@ -155,14 +276,14 @@ class AnalysisApiTests(unittest.TestCase):
                 self.assertEqual([doc["source"] for doc in documents], ["previous", "current"])
                 evidence = []
                 for document, version in zip(documents, ("nv_01", "nv_02"), strict=True):
-                    block = read_document(document["source"], document["document_id"])["blocks"][1]
-                    evidence.append({
+                    blocks = read_document(document["source"], document["document_id"])["blocks"]
+                    evidence.append([{
                         "noticeVersionId": version,
                         "attachmentId": None,
                         "location": block["locator"],
                         "excerpt": block["text"],
-                    })
-                before, after = evidence
+                    } for block in blocks])
+                (before_deadline, before), (after_deadline, after) = evidence
                 return {"structured_response": {
                     "fromVersionId": "nv_01",
                     "toVersionId": "nv_02",
@@ -174,6 +295,14 @@ class AnalysisApiTests(unittest.TestCase):
                         "afterEvidence": [after],
                         "previousItemIds": [],
                         "newItemPositions": [1],
+                    }, {
+                        "category": "DEADLINE",
+                        "kind": "UPDATED",
+                        "summary": "제안서 제출 마감을 12월 18일 17:00으로 변경했다.",
+                        "beforeEvidence": [before_deadline],
+                        "afterEvidence": [after_deadline],
+                        "previousItemIds": [],
+                        "newItemPositions": [2],
                     }],
                     "checklistItems": [{
                         "title": "웹 접근성 기준 준수",
@@ -184,6 +313,16 @@ class AnalysisApiTests(unittest.TestCase):
                         "submissionMethod": None,
                         "evidence": [after],
                         "position": 1,
+                        "previousItemId": None,
+                    }, {
+                        "title": "제안서 제출",
+                        "applicability": None,
+                        "requiredDocuments": ["제안서"],
+                        "criteria": None,
+                        "dueAt": "2026-12-18T17:00:00+09:00",
+                        "submissionMethod": None,
+                        "evidence": [after_deadline],
+                        "position": 2,
                         "previousItemId": None,
                     }],
                     "submissionUnits": [],
@@ -208,6 +347,8 @@ class AnalysisApiTests(unittest.TestCase):
             response = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")["result"]
             self.assertEqual(response["changes"][0]["newItemPositions"], [1])
             self.assertIn("KWCAG 2.2", response["checklistItems"][0]["evidence"][0]["excerpt"])
+            self.assertEqual(response["changes"][1]["newItemPositions"], [2])
+            self.assertEqual(response["checklistItems"][1]["dueAt"], "2026-12-18T17:00:00+09:00")
             self.assertEqual(response["submissionUnits"], [])
             create_agent.assert_called_once()
 

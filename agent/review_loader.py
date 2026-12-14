@@ -2,12 +2,17 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from pydantic import ValidationError
 
 from .analysis import Document
-from .contracts import ChecklistItem, DocumentReviewRequest, Identifier, WireModel
+from .contracts import (
+    DocumentReviewRequest,
+    Identifier,
+    StoredChecklist as ReviewChecklist,
+    StoredChecklistItem as ReviewChecklistItem,
+    WireModel,
+)
 from .document_parser import DocumentParseError, parse_document
 from .notice_loader import NoticeFile, NoticeInputError, read_original
 
@@ -16,17 +21,6 @@ class ReviewInputError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-class ReviewChecklistItem(ChecklistItem):
-    id: Identifier
-
-
-class ReviewChecklist(WireModel):
-    id: Identifier
-    noticeVersionId: Identifier
-    status: Literal["QUEUED", "RUNNING", "READY", "FAILED"]
-    items: list[ReviewChecklistItem]
 
 
 class ReviewSource(WireModel):

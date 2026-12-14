@@ -1,4 +1,4 @@
-"""Load the original files for a pair of locally archived notice versions."""
+"""Load the original files for locally archived notice versions."""
 
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -8,7 +8,7 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .analysis import Document, Snapshot
-from .contracts import Identifier, RevisionRequest
+from .contracts import Identifier, InitialChecklistRequest, RevisionRequest, StoredChecklist
 from .document_parser import DocumentParseError, parse_document
 
 
@@ -40,6 +40,7 @@ class NoticeVersion(BaseModel):
     official_revision: Identifier | None
     body: NoticeFile
     attachments: list[NoticeFile]
+    checklist: StoredChecklist | None = None
 
     @model_validator(mode="after")
     def unique_document_ids(self) -> Self:
@@ -63,12 +64,30 @@ class NoticeManifest(BaseModel):
         return self
 
 
+class InitialChecklistDocuments(BaseModel):
+    noticeVersionId: Identifier
+    current: Snapshot
+    attachments: dict[str, str | None]
+
+
 class RevisionDocuments(BaseModel):
     fromVersionId: Identifier
     toVersionId: Identifier
     previous: Snapshot
     current: Snapshot
     attachments: dict[str, str | None]
+    previousChecklist: StoredChecklist | None = None
+
+    @model_validator(mode="after")
+    def match_previous_checklist(self) -> Self:
+        checklist = self.previousChecklist
+        if checklist is None:
+            return self
+        if checklist.noticeVersionId != self.fromVersionId:
+            raise ValueError("이전 체크리스트는 비교 시작 버전의 체크리스트여야 합니다.")
+        if len({item.id for item in checklist.items}) != len(checklist.items):
+            raise ValueError("이전 체크리스트의 항목 ID가 중복되어 있습니다.")
+        return self
 
 
 def read_original(document_root: Path, file: NoticeFile) -> bytes:
@@ -99,7 +118,7 @@ def _load_version(version: NoticeVersion, document_root: Path) -> tuple[Snapshot
     for file in (version.body, *version.attachments):
         data = read_original(document_root, file)
         try:
-            blocks = parse_document(data, file.file_name)
+            blocks = parse_document(data, file.file_name, require_pdf_text_on_content_pages=True)
         except DocumentParseError as exc:
             raise NoticeInputError(exc.code, f"{file.file_name} 원문을 분석할 수 없습니다. {exc}") from exc
         document_id = f"{quote(version.id, safe='')}/{quote(file.id, safe='')}"
@@ -108,10 +127,7 @@ def _load_version(version: NoticeVersion, document_root: Path) -> tuple[Snapshot
     return Snapshot(notice_number=version.notice_number, revision=version.official_revision, documents=documents), attachment_ids
 
 
-def load_revision_documents(
-    request: RevisionRequest, *, manifest_path: str | Path, document_root: str | Path | None = None
-) -> RevisionDocuments:
-    manifest_file = Path(manifest_path)
+def _read_manifest(manifest_file: Path) -> dict[str, NoticeVersion]:
     try:
         manifest = NoticeManifest.model_validate_json(manifest_file.read_bytes())
     except FileNotFoundError as exc:
@@ -121,7 +137,27 @@ def load_revision_documents(
     except ValidationError as exc:
         raise NoticeInputError("INVALID_NOTICE_MANIFEST", "로컬 공고 목록의 형식 또는 식별자가 올바르지 않습니다.") from exc
 
-    by_id = {version.id: version for version in manifest.versions}
+    return {version.id: version for version in manifest.versions}
+
+
+def load_initial_checklist_documents(
+    request: InitialChecklistRequest, *, manifest_path: str | Path, document_root: str | Path | None = None
+) -> InitialChecklistDocuments:
+    manifest_file = Path(manifest_path)
+    version = _read_manifest(manifest_file).get(request.noticeVersionId)
+    if version is None:
+        raise NoticeInputError("NOTICE_VERSION_NOT_FOUND", "요청한 공고 버전을 찾을 수 없습니다.")
+
+    root = Path(document_root) if document_root is not None else manifest_file.parent
+    snapshot, attachment_ids = _load_version(version, root)
+    return InitialChecklistDocuments(noticeVersionId=version.id, current=snapshot, attachments=attachment_ids)
+
+
+def load_revision_documents(
+    request: RevisionRequest, *, manifest_path: str | Path, document_root: str | Path | None = None
+) -> RevisionDocuments:
+    manifest_file = Path(manifest_path)
+    by_id = _read_manifest(manifest_file)
     previous = by_id.get(request.fromVersionId)
     current = by_id.get(request.toVersionId)
     if previous is None or current is None:
@@ -132,10 +168,15 @@ def load_revision_documents(
     root = Path(document_root) if document_root is not None else manifest_file.parent
     previous_snapshot, previous_attachments = _load_version(previous, root)
     current_snapshot, current_attachments = _load_version(current, root)
-    return RevisionDocuments(
-        fromVersionId=previous.id,
-        toVersionId=current.id,
-        previous=previous_snapshot,
-        current=current_snapshot,
-        attachments=previous_attachments | current_attachments,
-    )
+    prior = previous.checklist
+    try:
+        return RevisionDocuments(
+            fromVersionId=previous.id,
+            toVersionId=current.id,
+            previous=previous_snapshot,
+            current=current_snapshot,
+            attachments=previous_attachments | current_attachments,
+            previousChecklist=prior if prior is not None and prior.status == "READY" else None,
+        )
+    except ValidationError as exc:
+        raise NoticeInputError("INVALID_PREVIOUS_CHECKLIST", "이전 기준 체크리스트의 버전 또는 항목 ID가 올바르지 않습니다.") from exc

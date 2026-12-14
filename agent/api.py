@@ -3,6 +3,7 @@
 import logging
 import os
 import secrets
+import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -25,10 +26,12 @@ from .contracts import (
     AnalysisJobResult,
     AnalysisJobStatus,
     DocumentReviewRequest,
+    InitialChecklistRequest,
     RevisionRequest,
 )
+from .initial_checklist import analyze_initial_checklist
 from .job_store import IdempotencyConflict, JobStore
-from .notice_loader import NoticeInputError, load_revision_documents
+from .notice_loader import NoticeInputError, load_initial_checklist_documents, load_revision_documents
 from .review import analyze_document_review
 from .review_loader import ReviewInputError, load_review_input
 from .revision import RevisionInputError, analyze_revision, analyze_revision_documents
@@ -66,6 +69,17 @@ def run_local_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
         return analyze_document_review(inputs, model_name=configured_model())
 
     manifest_path = os.environ.get("BIDPATCH_NOTICE_MANIFEST")
+    if isinstance(request, InitialChecklistRequest):
+        if not manifest_path:
+            raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "최초 체크리스트용 공고 입력이 설정되지 않았습니다.")
+        try:
+            documents = load_initial_checklist_documents(
+                request, manifest_path=manifest_path, document_root=document_root,
+            )
+        except NoticeInputError as exc:
+            raise AnalysisJobError(exc.code, str(exc)) from exc
+        return analyze_initial_checklist(documents, model_name=configured_model())
+
     fixture_path = os.environ.get("BIDPATCH_REVISION_FIXTURE")
     if not isinstance(request, RevisionRequest) or not (manifest_path or fixture_path):
         raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "이 분석 유형의 입력 연결이 준비되지 않았습니다.")
@@ -117,19 +131,31 @@ def create_app(
             logger.exception("Unexpected failure in analysis %s", analysis_id)
             failure = AnalysisFailure(code="ANALYSIS_FAILED", detail="분석 작업을 완료할 수 없습니다.", retryable=False)
         else:
-            store.succeed(analysis_id, output)
-            return
+            failure = None
 
-        store.fail(analysis_id, failure.model_dump(mode="json"))
+        try:
+            if failure is None:
+                store.succeed(analysis_id, output)
+            else:
+                store.fail(analysis_id, failure.model_dump(mode="json"))
+        except sqlite3.Error:
+            logger.exception("Unable to save the final status for analysis %s", analysis_id)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        store.initialize()
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bidpatch-analysis") as worker:
-            application.state.worker = worker
-            for analysis_id in store.queued_ids():
-                worker.submit(execute_job, analysis_id)
-            yield
+        with store.worker_lock():
+            store.initialize()
+            interrupted = AnalysisFailure(
+                code="ANALYSIS_INTERRUPTED",
+                detail="분석 서비스가 종료되어 작업이 중단되었습니다. 새 시도로 다시 접수해 주세요.",
+                retryable=True,
+            )
+            store.fail_interrupted_jobs(interrupted.model_dump(mode="json"))
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bidpatch-analysis") as worker:
+                application.state.worker = worker
+                for analysis_id in store.queued_ids():
+                    worker.submit(execute_job, analysis_id)
+                yield
 
     application = FastAPI(title="BidPatch Analysis", lifespan=lifespan)
 
