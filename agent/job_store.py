@@ -1,12 +1,18 @@
 """Persistent state for the internal analysis API."""
 
+import fcntl
 import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from time import sleep
 from typing import Any
 from uuid import uuid4
+
+
+TERMINAL_WRITE_ATTEMPTS = 3
+TERMINAL_WRITE_RETRY_DELAY = 0.1
 
 
 class IdempotencyConflict(ValueError):
@@ -15,7 +21,19 @@ class IdempotencyConflict(ValueError):
 
 class JobStore:
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        self.path = Path(path).resolve()
+
+    @contextmanager
+    def worker_lock(self) -> Iterator[None]:
+        """Keep a single worker responsible for recovery and execution per database."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(f"{self.path.name}.lock")
+        with lock_path.open("ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"An analysis worker already owns the database {self.path}.") from exc
+            yield
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -64,6 +82,13 @@ class JobStore:
             rows = connection.execute("SELECT id FROM analysis_jobs WHERE status = 'QUEUED' ORDER BY rowid")
             return [analysis_id for (analysis_id,) in rows]
 
+    def fail_interrupted_jobs(self, failure: dict[str, Any]) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE analysis_jobs SET status = 'FAILED', failure_json = ? WHERE status = 'RUNNING'",
+                (json.dumps(failure, ensure_ascii=False),),
+            )
+
     def claim(self, analysis_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
             updated = connection.execute(
@@ -96,15 +121,28 @@ class JobStore:
         }
 
     def succeed(self, analysis_id: str, result: dict[str, Any]) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                "UPDATE analysis_jobs SET status = 'SUCCEEDED', result_json = ? WHERE id = ? AND status = 'RUNNING'",
-                (json.dumps(result, ensure_ascii=False), analysis_id),
-            )
+        self._save_terminal(analysis_id, result_json=json.dumps(result, ensure_ascii=False))
 
     def fail(self, analysis_id: str, failure: dict[str, Any]) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                "UPDATE analysis_jobs SET status = 'FAILED', failure_json = ? WHERE id = ? AND status = 'RUNNING'",
-                (json.dumps(failure, ensure_ascii=False), analysis_id),
-            )
+        self._save_terminal(analysis_id, failure_json=json.dumps(failure, ensure_ascii=False))
+
+    def _save_terminal(
+        self, analysis_id: str, *, result_json: str | None = None, failure_json: str | None = None
+    ) -> None:
+        status = "SUCCEEDED" if result_json is not None else "FAILED"
+        for attempt in range(TERMINAL_WRITE_ATTEMPTS):
+            try:
+                with self._connect() as connection:
+                    connection.execute(
+                        "UPDATE analysis_jobs SET status = ?, result_json = ?, failure_json = ? "
+                        "WHERE id = ? AND status = 'RUNNING'",
+                        (status, result_json, failure_json, analysis_id),
+                    )
+            except sqlite3.OperationalError as exc:
+                # Extended SQLite error codes keep the primary code in the low byte.
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt + 1 == TERMINAL_WRITE_ATTEMPTS:
+                    raise
+                sleep(TERMINAL_WRITE_RETRY_DELAY)
+            else:
+                return

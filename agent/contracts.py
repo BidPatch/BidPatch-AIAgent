@@ -75,6 +75,17 @@ class ChecklistItem(WireModel):
     previousItemId: Identifier | None
 
 
+class StoredChecklistItem(ChecklistItem):
+    id: Identifier
+
+
+class StoredChecklist(WireModel):
+    id: Identifier
+    noticeVersionId: Identifier
+    status: Literal["QUEUED", "RUNNING", "READY", "FAILED"]
+    items: list[StoredChecklistItem]
+
+
 class SubmissionUnit(WireModel):
     unitCode: Identifier
     label: str

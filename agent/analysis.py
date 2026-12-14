@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import KeysView
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -133,9 +134,9 @@ class AnalysisResult(BaseModel):
 
 
 class DocumentReader:
-    def __init__(self, request: AnalysisRequest) -> None:
+    def __init__(self, request: AnalysisRequest | dict[Source, Snapshot | None]) -> None:
         self.documents: dict[tuple[Source, str], Document] = {}
-        snapshots: dict[Source, Snapshot | None] = {
+        snapshots: dict[Source, Snapshot | None] = request if isinstance(request, dict) else {
             "previous": request.previous,
             "current": request.current,
             "submission": request.submission,
@@ -144,7 +145,19 @@ class DocumentReader:
             if snapshot is not None:
                 for document in snapshot.documents:
                     self.documents[source, document.document_id] = prepare_document_for_reading(document)
-        self.read_locations: set[tuple[Source, str, str]] = set()
+        self.read_text: dict[tuple[Source, str, str], str] = {}
+
+    @classmethod
+    def for_current(cls, snapshot: Snapshot) -> Self:
+        return cls({"current": snapshot})
+
+    @property
+    def read_locations(self) -> KeysView[tuple[Source, str, str]]:
+        return self.read_text.keys()
+
+    @property
+    def all_blocks_read(self) -> bool:
+        return len(self.read_text) == sum(len(document.blocks) for document in self.documents.values())
 
     def list_documents(self) -> list[dict]:
         """이 분석에 포함된 이전 공고, 정정 공고, 제출본의 문서 목록을 확인한다."""
@@ -164,7 +177,7 @@ class DocumentReader:
         if document is None or not 1 <= start_block <= len(document.blocks):
             return {"error": "문서 목록에서 문서 ID와 읽기 시작 위치를 확인해 주세요."}
         blocks, next_block = read_document_page(document.blocks, start_block)
-        self.read_locations.update((source, document_id, block.locator) for block in blocks)
+        self.read_text.update(((source, document_id, block.locator), block.text) for block in blocks)
         return {
             "source": source,
             "document_id": document_id,

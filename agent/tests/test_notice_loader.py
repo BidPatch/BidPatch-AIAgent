@@ -13,9 +13,9 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from agent.api import ANALYSES_PATH, create_app
-from agent.contracts import RevisionRequest, RevisionResult
+from agent.contracts import InitialChecklistRequest, InitialChecklistResult, RevisionRequest, RevisionResult
 from agent.document_parser import DocumentParseError, parse_document
-from agent.notice_loader import NoticeInputError, load_revision_documents
+from agent.notice_loader import NoticeInputError, load_initial_checklist_documents, load_revision_documents
 from test_api import AUTH, headers, wait_for_status
 
 
@@ -112,6 +112,19 @@ class NoticeLoaderTests(unittest.TestCase):
         (page,) = parse_document(data, "proof.pdf", require_pdf_text_on_content_pages=True)
         self.assertEqual(page.locator, "2쪽")
 
+    def test_notice_loading_rejects_a_content_page_that_has_no_extractable_text(self):
+        mixed = pdf_bytes(first_page_contents=b"20 20 80 80 re f")
+        self.versions[0]["attachments"] = [self.write_file("mixed", "혼합 첨부.pdf", mixed)]
+        self.write_manifest()
+
+        initial = InitialChecklistRequest(type="INITIAL_CHECKLIST", noticeVersionId="nv_01")
+        for loader, request in ((load_initial_checklist_documents, initial), (load_revision_documents, self.request)):
+            with self.subTest(type=request.type), self.assertRaises(NoticeInputError) as error:
+                loader(request, manifest_path=self.manifest, document_root=self.root)
+            self.assertEqual(error.exception.code, "DOCUMENT_TEXT_UNAVAILABLE")
+            self.assertIn("혼합 첨부.pdf", str(error.exception))
+            self.assertIn("1쪽", str(error.exception))
+
     def test_checks_stored_versions_and_preserves_source_ids(self):
         documents = self.load()
         self.assertEqual(documents.previous.revision, documents.current.revision)
@@ -123,6 +136,20 @@ class NoticeLoaderTests(unittest.TestCase):
         with self.assertRaises(NoticeInputError) as error:
             self.load()
         self.assertEqual(error.exception.code, "NON_CONSECUTIVE_NOTICE_VERSIONS")
+
+    def test_revision_loads_only_the_ready_checklist_from_previous_version(self):
+        self.versions[0]["checklist"] = {
+            "id": "cl_01", "noticeVersionId": "nv_01", "status": "READY", "items": [],
+        }
+        self.assertEqual(self.load().previousChecklist.id, "cl_01")
+
+        self.versions[0]["checklist"]["status"] = "FAILED"
+        self.assertIsNone(self.load().previousChecklist)
+
+        self.versions[0]["checklist"].update(status="READY", noticeVersionId="nv_02")
+        with self.assertRaises(NoticeInputError) as error:
+            self.load()
+        self.assertEqual(error.exception.code, "INVALID_PREVIOUS_CHECKLIST")
 
     def test_missing_tampered_and_unsupported_files_have_distinct_errors(self):
         self.versions[1]["attachments"][0]["storage_key"] = "missing"
@@ -196,3 +223,33 @@ class NoticeLoaderTests(unittest.TestCase):
             accepted = client.post(ANALYSES_PATH, json=self.request.model_dump(), headers=headers("analysis:revision:nv_02:2"))
             failure = wait_for_status(client, accepted.headers["Location"], "FAILED")["failure"]
             self.assertEqual(failure["code"], "DOCUMENT_NOT_FOUND")
+
+    def test_initial_checklist_request_loads_only_its_notice_body_and_attachments(self):
+        self.versions[0]["attachments"] = [self.attachment]
+        self.versions[1]["body"]["storage_key"] = "other_version_missing"
+        self.write_manifest()
+        configuration = {
+            "OPENAI_API_KEY": "test-key",
+            "BIDPATCH_NOTICE_MANIFEST": str(self.manifest),
+            "BIDPATCH_DOCUMENT_ROOT": str(self.root),
+        }
+
+        def analyze(documents, *, model_name):
+            self.assertEqual(documents.noticeVersionId, "nv_01")
+            self.assertEqual(documents.attachments, {"nv_01/body": None, "nv_01/rfp": "rfp"})
+            self.assertEqual(documents.current.documents[0].blocks[0].text, "Submission deadline")
+            self.assertIn("SFR-009", documents.current.documents[1].blocks[1].text)
+            return InitialChecklistResult(noticeVersionId="nv_01", checklistItems=[], submissionUnits=[])
+
+        app = create_app(job_db=self.root.parent / "jobs.sqlite3", service_token=AUTH["Authorization"].split()[1])
+        with (
+            patch.dict(os.environ, configuration),
+            patch("agent.api.analyze_initial_checklist", side_effect=analyze) as executor,
+            TestClient(app) as client,
+        ):
+            request = {"type": "INITIAL_CHECKLIST", "noticeVersionId": "nv_01"}
+            accepted = client.post(ANALYSES_PATH, json=request, headers=headers("analysis:initial_checklist:nv_01:1"))
+            self.assertEqual(accepted.status_code, 202)
+            completed = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")
+            self.assertEqual(completed["result"]["noticeVersionId"], "nv_01")
+            executor.assert_called_once()
