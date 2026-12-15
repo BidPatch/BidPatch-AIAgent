@@ -1,8 +1,10 @@
 """Validate structured checklist and notice evidence before saving an analysis result."""
 
+import re
 from collections.abc import Iterable
 
 from .analysis import DocumentReader, Source
+from .citations import contains_quote
 from .contracts import ChecklistItem, NoticeEvidence, SubmissionUnit
 
 
@@ -11,6 +13,22 @@ REVISION_KINDS = frozenset({"ADDED", "UPDATED", "REMOVED"})
 SUBMISSION_UNIT_CODES = frozenset({"PRICE_BID", "JOINT_AGREEMENT", "PROPOSAL"})
 
 EvidenceText = dict[tuple[str, str | None, str], str]
+_VERSION = re.compile(r"(?<![A-Za-z])([A-Za-z]{2,})\)?[ \t]*(\d+\.\d+(?:\.\d+)*)")
+
+
+class NoticeCoverageError(ValueError):
+    """A link, explicit version or deadline conflicts with the supplied evidence."""
+
+
+def conflicting_version(expected: str, cited: str) -> bool:
+    """Compare a single explicit version on both sides. Leave absent or mixed labels to the model."""
+    left = set(_VERSION.findall(expected.casefold()))
+    right = set(_VERSION.findall(cited.casefold()))
+    if len(left) != 1 or len(right) != 1:
+        return False
+    name, version = next(iter(left))
+    other_name, other_version = next(iter(right))
+    return name == other_name and version != other_version
 
 
 def validate_checklist_structure(
@@ -35,6 +53,9 @@ def validate_checklist_structure(
         raise ValueError("제출 기한에는 시간대가 필요합니다.")
     if any(not item.evidence for item in items) or any(not unit.evidence for unit in units):
         raise ValueError("각 요건과 제출 단위에 공고 원문 근거가 필요합니다.")
+    for item in items:
+        if conflicting_version(f"{item.title} {item.criteria or ''}", "\n".join(ref.excerpt for ref in item.evidence)):
+            raise NoticeCoverageError(f"체크리스트 {item.position}번의 규격 버전이 공고 근거와 다릅니다.")
 
     unit_codes = [unit.unitCode for unit in units]
     if not set(unit_codes).issubset(SUBMISSION_UNIT_CODES) or len(unit_codes) != len(set(unit_codes)):
@@ -53,6 +74,5 @@ def read_notice_evidence(
 def validate_notice_evidence(references: Iterable[NoticeEvidence], excerpts: EvidenceText) -> None:
     for ref in references:
         original = excerpts.get((ref.noticeVersionId, ref.attachmentId, ref.location))
-        excerpt = " ".join(ref.excerpt.split())
-        if original is None or not excerpt or excerpt not in " ".join(original.split()):
+        if not contains_quote(original, ref.excerpt):
             raise ValueError("분석 결과에 실제 읽은 공고 원문과 일치하지 않는 근거가 있습니다.")

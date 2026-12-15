@@ -9,10 +9,13 @@ from typing import TYPE_CHECKING
 from .analysis import DEFAULT_MODEL, DocumentReader
 from .contracts import InitialChecklistResult
 from .notice_result_validation import (
+    NoticeCoverageError,
     read_notice_evidence,
     validate_checklist_structure,
     validate_notice_evidence,
 )
+from .prompts import DEADLINE_GUIDANCE
+from .revision_deadlines import validate_initial_deadlines
 
 if TYPE_CHECKING:
     from .notice_loader import InitialChecklistDocuments
@@ -25,6 +28,9 @@ INITIAL_CHECKLIST_PROMPT = """당신은 공공 IT 입찰을 돕는 BidPatch 에�
 3. checklistItems의 position은 1부터 순서대로 부여하고 previousItemId는 null로 두세요. 제출 요건이 확인되지 않을 때는 빈 목록을 반환할 수 있습니다.
 4. submissionUnits에는 원문에서 확인한 제출 단위를 기록하세요. 가격입찰서는 PRICE_BID, 공동수급협정서는 JOINT_AGREEMENT, 제안서는 PROPOSAL을 사용하세요. 제출 단위의 적용 조건과 원문 근거를 포함하세요. 사용자가 실제로 제출했는지는 이번 작업에서 판단하지 마세요.
 5. 근거에는 직접 읽은 위치와 실제 발췌문을 사용하세요. 요청의 문서 매핑에서 noticeVersionId와 attachmentId를 가져오세요. 공고 본문의 attachmentId는 null입니다.
+6. 본문과 첨부의 각 필수 제출·기술 조건을 빠짐없이 연결하세요. 근거에는 수량, 기준 버전, 비용 부담 등 필수 조건이 포함된 문장이나 표 행을 인용하세요.
+7. '공고 기본정보 · bid_deadline_at'은 공식 입찰 마감일시(한국시간)이고 attachmentId는 null입니다. 첨부의 마감도 확인하고 제안서·협정서 마감과 구분하세요. 해당 제출 요건에만 dueAt과 원문 근거를 기록하세요. 입찰 마감 정보만으로 제출 요건을 만들지 마세요.
+8. 답변 전에 원문의 각 의무와 체크리스트를 대조하세요. 예시와 적용 조건을 구분하고, 한 문장에 여러 의무가 있으면 각각 확인하세요. 이행 주체, 비용 부담자, 부정·예외 조건이 인용문과 일치하는지 확인하세요.
 """
 
 
@@ -41,6 +47,10 @@ def _validate_result(
     references = [ref for item in result.checklistItems for ref in item.evidence]
     references.extend(ref for unit in result.submissionUnits for ref in unit.evidence)
     validate_notice_evidence(references, excerpts)
+    try:
+        validate_initial_deadlines(result.checklistItems, documents, excerpts)
+    except ValueError as exc:
+        raise NoticeCoverageError(str(exc)) from exc
 
 
 def analyze_initial_checklist(
@@ -64,7 +74,7 @@ def analyze_initial_checklist(
     agent = create_deep_agent(
         model=ChatOpenAI(model=model_name, use_responses_api=True, store=False),
         tools=[reader.list_documents, reader.read_document],
-        system_prompt=INITIAL_CHECKLIST_PROMPT,
+        system_prompt=INITIAL_CHECKLIST_PROMPT + DEADLINE_GUIDANCE,
         response_format=InitialChecklistResult,
     )
     identity = [
@@ -73,11 +83,13 @@ def analyze_initial_checklist(
             "document_id": document_id,
             "noticeVersionId": documents.noticeVersionId,
             "attachmentId": documents.attachments[document_id],
+            "duplicateAttachmentIds": documents.duplicate_attachment_ids.get(document_id, []),
         }
         for source, document_id in reader.documents
     ]
     instructions = (
         f"공고 버전 ID {documents.noticeVersionId}\n"
+        "같은 원본을 가리키는 duplicateAttachmentIds는 참고용입니다. 인용할 때는 대표 attachmentId를 사용하세요.\n"
         f"근거 문서 식별자 {json.dumps(identity, ensure_ascii=False)}"
     )
     state = agent.invoke({"messages": [{"role": "user", "content": instructions}]})

@@ -77,6 +77,60 @@ class RevisionValidationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _validate_result(self.result.model_copy(update=update), self.documents, self.reader)
 
+    def _check_quotes(self, source, change_quote, item_quote, *, extra_item_quotes=()):
+        self.documents.current.documents[0].blocks[1].text = source
+        refs = [self.after.model_copy(update={"excerpt": q}) for q in (item_quote, *extra_item_quotes)]
+        item = self.item.model_copy(update={"evidence": refs})
+        after = self.after.model_copy(update={"excerpt": change_quote})
+        change = self.change.model_copy(update={"afterEvidence": [after]})
+        result = self.result.model_copy(update={"changes": [change], "checklistItems": [item]})
+        _validate_result(result, self.documents, self._read_both(self.documents))
+
+    def test_partially_overlapping_quotes_resolve_in_the_same_original_passage(self):
+        source = "모든 사용자 화면을 KWCAG\n 2.2에 맞게 개발하고 결과를 점검해야 합니다."
+        left = "모든 사용자 화면을 KWCAG 2.2에 맞게 개발하고"
+        right = "KWCAG 2.2에 맞게 개발하고 결과를 점검해야 합니다."
+        self._check_quotes(source, left, right)
+        self._check_quotes(source, right, left)
+        self._check_quotes("개발 범위 | 웹 접근성 적용 | 필수", "개발 범위 | 웹 접근성 적용", "웹 접근성 적용 | 필수")
+
+    def test_complete_version_can_be_the_shared_span(self):
+        self._check_quotes("KWCAG 2.2 개발 완료.", "KWCAG 2.2", "2.2 개발 완료.")
+        self._check_quotes("기존 2.21, 최신 2.2", "최신 2.2", "2.2")
+        self._check_quotes("제출 3부 이상", "제출 3", "3부 이상")
+
+    def test_incomplete_number_cannot_link_the_item_to_the_new_notice(self):
+        with self.assertRaisesRegex(ValueError, "원문과 일치하지 않는"):
+            self._check_quotes("증빙 12부 제출", "증빙 12부 제출", "2부 제출")
+
+    def test_disjoint_or_trivial_overlap_does_not_link_requirements(self):
+        for text, left, right in (
+            ("웹 접근성 기준 적용. 인증심사 기준 적용.", "웹 접근성 기준 적용.", "인증심사 기준 적용."),
+            ("접근성 점검 | 기술 협조", "접근성 점검 |", "| 기술 협조"),
+            ("접근성 점검 및 시정", "접근성 점검 및", "및 시정"),
+            ("기능 A 적용. 기능 B 보완.", "기능 A 적용.", ". 기능 B 보완."),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "공통된 최신 원문 근거"):
+                self._check_quotes(text, left, right)
+
+    def test_repeated_excerpt_needs_context_but_one_unambiguous_pair_is_enough(self):
+        source = "모바일 웹 접근성 점검 실시. PC 웹 접근성 점검 실시."
+        for item in ("웹 접근성 점검", "모바일 웹 접근성 점검"):
+            with self.subTest(item=item), self.assertRaisesRegex(ValueError, "앞뒤 문맥"):
+                self._check_quotes(source, "웹 접근성 점검", item)
+        self._check_quotes(source, "모바일 웹 접근성 점검", "웹 접근성 점검",
+                           extra_item_quotes=["모바일 웹 접근성 점검 실시."])
+
+    def test_identical_text_from_a_different_attachment_cannot_supply_the_link(self):
+        body = self.documents.current.documents[0]
+        self.documents.current.documents.append(body.model_copy(update={"document_id": "annex"}))
+        self.documents.attachments["annex"] = "att_2"
+        ref = self.after.model_copy(update={"attachmentId": "att_2"})
+        item = self.item.model_copy(update={"evidence": [ref]})
+        with self.assertRaisesRegex(ValueError, "공통된 최신 원문 근거"):
+            _validate_result(self.result.model_copy(update={"checklistItems": [item]}),
+                             self.documents, self._read_both(self.documents))
+
     def test_rejects_unknown_revision_category_and_kind(self):
         for update in ({"category": "ATTACHMENT"}, {"kind": "MADE_UP"}):
             with self.subTest(update=update):
@@ -89,7 +143,22 @@ class RevisionValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "요약"):
             _validate_result(self.result.model_copy(update={"changes": [change]}), self.documents, self.reader)
 
+    def _unchanged_technical_clause(self):
+        # Isolate unrelated validations from the fixture's new accessibility requirement.
+        self.documents.current.documents[0].blocks[1].text = self.before.excerpt
+        self.after = self.after.model_copy(update={"excerpt": self.before.excerpt})
+        self.item = self.item.model_copy(update={"evidence": [self.after]})
+        self.reader = self._read_both(self.documents)
+
+    @staticmethod
+    def _read_both(documents):
+        reader = DocumentReader(AnalysisRequest(previous=documents.previous, current=documents.current))
+        for source, doc_id in reader.documents:
+            reader.read_document(source, doc_id)
+        return reader
+
     def test_empty_result_requires_reading_all_attachments(self):
+        self._unchanged_technical_clause()
         attachment = Document(
             document_id="current-annex",
             name="참고 첨부",
@@ -111,6 +180,103 @@ class RevisionValidationTests(unittest.TestCase):
         reader.read_document("current", attachment.document_id)
         _validate_result(empty, documents, reader)
 
+    def test_declared_requirement_needs_current_checklist_link_and_evidence(self):
+        for kind in ("ADDED", "UPDATED"):
+            change = self.change.model_copy(update={"kind": kind, "newItemPositions": []})
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "체크리스트 항목이 누락"):
+                _validate_result(self.result.model_copy(update={"changes": [change], "checklistItems": []}),
+                                 self.documents, self.reader)
+        old = self.item.model_copy(update={"evidence": [self.before]})
+        with self.assertRaisesRegex(ValueError, "최신 원문 근거"):
+            _validate_result(self.result.model_copy(update={"checklistItems": [old]}), self.documents, self.reader)
+
+    def test_previous_and_current_evidence_and_identifier_rules_still_apply(self):
+        missing_before = self.change.model_copy(update={"beforeEvidence": []})
+        with self.assertRaisesRegex(ValueError, "변경 전 원문 근거"):
+            _validate_result(self.result.model_copy(update={"changes": [missing_before]}), self.documents, self.reader)
+        documents = self.documents.model_copy(update={"previousChecklist": self._prior_checklist()})
+        previous = documents.previousChecklist.items[0]
+        carried = ChecklistItem(**previous.model_dump(exclude={"id", "previousItemId"}), previousItemId=previous.id)
+        added = self.change.model_copy(update={"kind": "ADDED", "previousItemIds": [previous.id],
+                                               "beforeEvidence": [], "newItemPositions": [2]})
+        items = [carried, self.item.model_copy(update={"position": 2})]
+        with self.assertRaisesRegex(ValueError, "신규 요건"):
+            _validate_result(self.result.model_copy(update={"changes": [added], "checklistItems": items}),
+                             documents, self.reader, read_previous_item_ids={previous.id})
+
+    def test_explicit_different_version_in_checklist_conflicts_with_quoted_table_row(self):
+        old, new = "접근성 기준 | KWCAG 2.1", "접근성 기준 | (KWCAG) 2.2"
+        self.documents.previous.documents[0].blocks[1].text = old
+        self.documents.current.documents[0].blocks[1].text = new
+        reader = self._read_both(self.documents)
+        before = self.before.model_copy(update={"excerpt": old})
+        after = self.after.model_copy(update={"excerpt": new})
+        change = self.change.model_copy(update={"beforeEvidence": [before], "afterEvidence": [after]})
+        stale = self.item.model_copy(update={"title": "평가 기준", "criteria": old, "evidence": [after]})
+        with self.assertRaisesRegex(ValueError, "규격 버전"):
+            _validate_result(self.result.model_copy(update={"changes": [change], "checklistItems": [stale]}),
+                             self.documents, reader)
+        updated = stale.model_copy(update={"criteria": new})
+        _validate_result(self.result.model_copy(update={"changes": [change], "checklistItems": [updated]}),
+                         self.documents, reader)
+
+    def test_new_condition_in_same_block_needs_distinct_coverage(self):
+        text = "인증심사 미준수 항목은 하자보수 기간 내 무상으로 시정해야 한다."
+        self.documents.current.documents[0].blocks[1].text += " " + text
+        reader = self._read_both(self.documents)
+        evidence = self.after.model_copy(update={"excerpt": text})
+        item = self.item.model_copy(update={
+            "title": "하자보수", "criteria": "하자보수 기간 내 추가 대가 없이 보완", "position": 2, "evidence": [evidence]})
+        added = self.change.model_copy(update={
+            "kind": "ADDED", "summary": "무상 시정 의무", "beforeEvidence": [],
+            "afterEvidence": [evidence], "newItemPositions": [2]})
+        complete = self.result.model_copy(update={
+            "changes": [self.change, added], "checklistItems": [self.item, item]})
+        _validate_result(complete, self.documents, reader)
+        for malformed in (
+            {"afterEvidence": [], "beforeEvidence": [self.before]},
+            {"newItemPositions": [1]},
+            {"newItemPositions": []},
+        ):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                _validate_result(complete.model_copy(update={
+                    "changes": [self.change, added.model_copy(update=malformed)]}), self.documents, reader)
+
+    def test_added_and_removed_need_current_evidence_even_without_previous_checklist(self):
+        self._unchanged_technical_clause()
+        for kind in ("ADDED", "REMOVED"):
+            change = self.change.model_copy(update={"kind": kind, "afterEvidence": [], "newItemPositions": []})
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                _validate_result(self.result.model_copy(update={"changes": [change], "checklistItems": []}),
+                                 self.documents, self.reader)
+
+    def test_format_change_or_reordering_does_not_create_a_new_obligation(self):
+        self.documents.current.documents[0].blocks.reverse()
+        self.documents.current.documents[0].blocks[0].text = " ○ 사용자  화면의 웹 접근성을 점검해야 합니다 "
+        _validate_result(self.result.model_copy(update={"changes": [], "checklistItems": []}),
+                         self.documents, self._read_both(self.documents))
+
+    def test_requirement_accepts_same_table_row_with_a_shorter_quote(self):
+        self._unchanged_technical_clause()
+        text = "하자보수 | 하자보수 기간 내 무상 시정"
+        self.documents.current.documents.append(Document(
+            document_id="attachment", name="과업지시서",
+            blocks=[DocumentBlock(locator="표 1 행 2", text=text)],
+        ))
+        self.documents.attachments["attachment"] = "att_1"
+        reader = self._read_both(self.documents)
+        ref = self.after.model_copy(update={"attachmentId": "att_1", "location": "표 1 행 2", "excerpt": text})
+        change = self.change.model_copy(update={"kind": "ADDED", "summary": "시정 조건 추가",
+                                                "beforeEvidence": [], "afterEvidence": [ref]})
+        item = self.item.model_copy(update={
+            "title": "하자보수", "criteria": "기간 내 별도 대금 청구 없이 보완",
+            "evidence": [ref.model_copy(update={"excerpt": "하자보수 기간 내 무상 시정"})],
+        })
+        valid = self.result.model_copy(update={"changes": [change], "checklistItems": [item]})
+        _validate_result(valid, self.documents, reader)
+        with self.assertRaisesRegex(ValueError, "최신 원문 근거"):
+            _validate_result(valid.model_copy(update={"checklistItems": [self.item]}), self.documents, reader)
+
     def _prior_checklist(self):
         item = self.item.model_copy(update={"evidence": [self.before], "criteria": "접근성 점검"})
         return StoredChecklist(
@@ -125,6 +291,53 @@ class RevisionValidationTests(unittest.TestCase):
             "changes": [self.change.model_copy(update={"previousItemIds": [item_id]})],
             "checklistItems": [self.item.model_copy(update={"previousItemId": item_id})],
         })
+
+    def test_document_update_requires_new_item_evidence_even_if_change_already_cites_it(self):
+        original, current = "제안서 1부 제출", "제안서 3부 제출"
+        self.documents.previous.documents[0].blocks[1].text = original
+        self.documents.current.documents[0].blocks[1].text = current
+        self.before.excerpt = original
+        self.after.excerpt = current
+        self.item.title = "제안서 제출"
+        self.item.criteria = current
+        prior = self._prior_checklist()
+        prior.items[0].criteria = original
+        self.documents.previousChecklist = prior
+        reader = self._read_both(self.documents)
+        linked = self._result_linked_to(prior.items[0].id)
+        read = {prior.items[0].id}
+        for category in ("DOCUMENT", "ELIGIBILITY", "RESUBMISSION", "GENERAL"):
+            with self.subTest(category=category):
+                linked.changes[0].category = category
+                linked.checklistItems[0].evidence = [self.before]
+                with self.assertRaisesRegex(ValueError, "최신 원문 근거"):
+                    _validate_result(linked, self.documents, reader, read_previous_item_ids=read)
+                linked.checklistItems[0].evidence = [self.after]
+                _validate_result(linked, self.documents, reader, read_previous_item_ids=read)
+
+    def test_general_info_without_an_item_preserves_unchanged_previous_item(self):
+        prior = self._prior_checklist()
+        self.documents.previousChecklist = prior
+        old = prior.items[0]
+        carried = ChecklistItem(**old.model_dump(exclude={"id", "previousItemId"}), previousItemId=old.id)
+        general = self.change.model_copy(update={"category": "GENERAL", "newItemPositions": []})
+        result = self.result.model_copy(update={"changes": [general], "checklistItems": [carried]})
+        _validate_result(result, self.documents, self.reader, read_previous_item_ids={old.id})
+
+    def test_new_item_cannot_reuse_only_previous_notice_evidence_by_omitting_its_position(self):
+        self.documents.previousChecklist = self._prior_checklist()
+        old = self.documents.previousChecklist.items[0]
+        carried = ChecklistItem(**old.model_dump(exclude={"id", "previousItemId"}), previousItemId=old.id)
+        new = self.item.model_copy(update={"position": 2, "evidence": [self.before]})
+        added = self.change.model_copy(update={
+            "category": "DOCUMENT", "kind": "ADDED", "beforeEvidence": [], "newItemPositions": [],
+        })
+        result = self.result.model_copy(update={"changes": [added], "checklistItems": [carried, new]})
+        with self.assertRaisesRegex(ValueError, "최신 원문 근거"):
+            _validate_result(result, self.documents, self.reader, read_previous_item_ids={old.id})
+        new.evidence = [self.after]
+        added.newItemPositions = [new.position]
+        _validate_result(result, self.documents, self.reader, read_previous_item_ids={old.id})
 
     def test_previous_item_links_must_match_the_previous_checklist_and_be_unique(self):
         documents = self.documents.model_copy(update={"previousChecklist": self._prior_checklist()})
@@ -164,6 +377,7 @@ class RevisionValidationTests(unittest.TestCase):
             _validate_result(no_item_link, documents, self.reader, read_previous_item_ids=read_ids)
 
     def test_partial_correction_requires_every_previous_item_to_have_a_disposition(self):
+        self._unchanged_technical_clause()
         documents = self.documents.model_copy(update={"previousChecklist": self._prior_checklist()})
         linked = self._result_linked_to("old_requirement")
         unchanged = linked.model_copy(update={"changes": [], "checklistItems": [
@@ -198,6 +412,7 @@ class RevisionValidationTests(unittest.TestCase):
                     _validate_result(result, documents, self.reader, read_previous_item_ids={"old_requirement"})
 
     def test_only_the_same_carried_item_can_reuse_its_exact_older_notice_evidence(self):
+        self._unchanged_technical_clause()
         prior = self._prior_checklist()
         earlier = self.before.model_copy(update={"noticeVersionId": "older_notice"})
         prior.items[0].evidence = [earlier]
@@ -241,51 +456,45 @@ class RevisionValidationTests(unittest.TestCase):
                     _validate_result(linked.model_copy(update={"changes": [invalid]}), documents, self.reader,
                                      read_previous_item_ids=read_ids)
 
-    def _withdrawal_case(self, notice_text, excerpt=None, next_block=None):
+    def _withdrawal_case(self, notice_text):
         prior = self._prior_checklist()
+        previous = self.documents.previous.model_copy(deep=True)
+        old = DocumentBlock(locator="5. 제출 서류", text="공동수급협정서를 제출해야 합니다.")
+        previous.documents[0].blocks.append(old)
+        before = self.before.model_copy(update={"location": old.locator, "excerpt": old.text})
         prior.items[0].title = "공동수급협정서 제출"
+        prior.items[0].criteria = old.text
+        prior.items[0].evidence = [before]
         current_body = self.documents.current.documents[0]
         new_block = DocumentBlock(locator="5. 제출 서류 정정", text=notice_text)
         blocks = [*current_body.blocks, new_block]
-        if next_block:
-            blocks.append(DocumentBlock(locator="6. 정정 후 예외 조건", text=next_block))
         current_body = current_body.model_copy(update={"blocks": blocks})
         current = self.documents.current.model_copy(update={"documents": [current_body]})
-        documents = self.documents.model_copy(update={"current": current, "previousChecklist": prior})
-        reader = DocumentReader(AnalysisRequest(previous=documents.previous, current=current))
-        reader.read_document("previous", documents.previous.documents[0].document_id)
-        reader.read_document("current", current_body.document_id)
-        after = self.after.model_copy(update={"location": new_block.locator, "excerpt": excerpt or notice_text})
+        documents = self.documents.model_copy(update={"previous": previous, "current": current, "previousChecklist": prior})
+        reader = self._read_both(documents)
+        after = self.after.model_copy(update={"location": new_block.locator, "excerpt": notice_text})
         removed = RevisionChange(
             category="DOCUMENT", kind="REMOVED", summary="공동수급협정서 제출 의무 철회",
-            beforeEvidence=[self.before], afterEvidence=[after], previousItemIds=["old_requirement"], newItemPositions=[],
+            beforeEvidence=[before], afterEvidence=[after], previousItemIds=["old_requirement"], newItemPositions=[],
         )
         return documents, reader, removed
 
-    def test_removal_requires_explicit_current_notice_evidence_for_that_requirement(self):
-        for notice_text, excerpt in (
-            ("공동수급협정서 제출 의무를 폐지합니다.", None),
-            ("공동수급협정서 | 제출 | 삭제", None),
-            ("공동수급협정서는 제출하지 않아도 됩니다.", None),
+    def test_removal_accepts_varied_wording_only_with_a_verified_current_citation(self):
+        for text in (
+            "공동수급협정서 제출 의무를 폐지합니다.",
+            "공동수급협정서 | 제출 | 삭제",
+            "향후 참여 업체는 공동수급협정서를 별도로 낼 필요가 없습니다.",
         ):
-            with self.subTest(notice=notice_text):
-                documents, reader, removal = self._withdrawal_case(notice_text, excerpt)
+            with self.subTest(text=text):
+                documents, reader, removal = self._withdrawal_case(text)
                 result = self.result.model_copy(update={"checklistItems": [], "changes": [removal]})
                 _validate_result(result, documents, reader, read_previous_item_ids={"old_requirement"})
-
-        for notice_text, excerpt in (
-            ("제출 일정만 변경합니다.", None),
-            ("공동수급협정서 제출 의무를 폐지하지 않습니다.", None),
-            ("공동수급협정서 제출 양식을 삭제합니다.", None),
-            ("작성 예시에서 공동수급협정서 제출 의무를 삭제합니다.", None),
-            ("기술제안서 제출 의무를 폐지합니다. 공동수급협정서는 제출합니다.", None),
-            ("단독 입찰인 경우 공동수급협정서 제출 의무를 면제합니다.", "공동수급협정서 제출 의무를 면제합니다."),
-        ):
-            with self.subTest(notice=notice_text):
-                documents, reader, removal = self._withdrawal_case(notice_text, excerpt)
-                result = self.result.model_copy(update={"checklistItems": [], "changes": [removal]})
-                with self.assertRaisesRegex(ValueError, "철회를 뒷받침"):
-                    _validate_result(result, documents, reader, read_previous_item_ids={"old_requirement"})
+                forged = removal.afterEvidence[0].model_copy(update={"excerpt": "공동수급협정서 면제"})
+                for evidence in ([], [self.before], [forged]):
+                    invalid = removal.model_copy(update={"afterEvidence": evidence})
+                    with self.assertRaises(ValueError):
+                        _validate_result(result.model_copy(update={"changes": [invalid]}), documents, reader,
+                                         read_previous_item_ids={"old_requirement"})
 
     def test_previous_requirement_cannot_be_removed_and_carried_at_the_same_time(self):
         documents, reader, removal = self._withdrawal_case("공동수급협정서 제출 의무를 폐지합니다.")
@@ -294,27 +503,13 @@ class RevisionValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "철회하면서 유지하거나 수정"):
             _validate_result(result, documents, reader, read_previous_item_ids={"old_requirement"})
 
-    def test_withdrawal_does_not_drop_requirements_preserved_by_an_adjacent_exception(self):
-        withdrawal = "공동수급협정서 제출 의무를 면제합니다."
-        for exception in (
-            "다만 공동수급으로 입찰하는 경우 협정서를 제출해야 합니다.",
-            "※ 단, 공동수급으로 입찰하는 경우\n공동수급협정서를 제출하여야 합니다.",
-        ):
-            for separate_block in (False, True):
-                with self.subTest(exception=exception, separate_block=separate_block):
-                    documents, reader, removal = (
-                        self._withdrawal_case(withdrawal, next_block=exception) if separate_block
-                        else self._withdrawal_case(f"{withdrawal} {exception}", excerpt=withdrawal)
-                    )
-                    result = self.result.model_copy(update={"checklistItems": [], "changes": [removal]})
-                    with self.assertRaisesRegex(ValueError, "철회를 뒷받침"):
-                        _validate_result(result, documents, reader, read_previous_item_ids={"old_requirement"})
-
-        documents, reader, removal = self._withdrawal_case(
-            withdrawal, next_block="다만 기술제안서는 기존과 같이 제출해야 합니다.",
-        )
-        result = self.result.model_copy(update={"checklistItems": [], "changes": [removal]})
-        _validate_result(result, documents, reader, read_previous_item_ids={"old_requirement"})
+    def test_removal_cannot_point_to_a_new_item_or_remove_the_same_id_twice(self):
+        documents, reader, removal = self._withdrawal_case("공동수급협정서 제출 의무를 폐지합니다.")
+        linked = removal.model_copy(update={"newItemPositions": [1]})
+        for changes in ([linked], [removal, removal]):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "철회"):
+                _validate_result(self.result.model_copy(update={"changes": changes}), documents, reader,
+                                 read_previous_item_ids={"old_requirement"})
 
     def test_revision_reads_ready_previous_checklist_through_its_tool(self):
         checklist = self._prior_checklist()

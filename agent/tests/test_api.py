@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import subprocess
@@ -113,6 +114,48 @@ class AnalysisApiTests(unittest.TestCase):
             self.assertEqual(client.get(f"{ANALYSES_PATH}/unknown", headers=AUTH).status_code, 404)
             invalid = {**REVISION, "previous": {"documents": []}}
             self.assertEqual(client.post(ANALYSES_PATH, json=invalid, headers=headers("bad")).status_code, 422)
+
+    def test_legacy_endpoint_is_absent_without_explicit_opt_in(self):
+        for value in (None, "false", "typo"):
+            with self.subTest(value=value), patch.dict(os.environ):
+                if value is None:
+                    os.environ.pop("BIDPATCH_ENABLE_LEGACY_ANALYZE", None)
+                else:
+                    os.environ["BIDPATCH_ENABLE_LEGACY_ANALYZE"] = value
+                app = self.create_app()
+                self.assertNotIn("/analyze", app.openapi()["paths"])
+                with TestClient(app, client=("127.0.0.1", 12345)) as client:
+                    self.assertEqual(client.post("/analyze", json={}).status_code, 404)
+
+    def test_opt_in_legacy_endpoint_only_accepts_direct_loopback_requests(self):
+        fixture = Path(__file__).parents[1] / "examples" / "notice-change.json"
+        payload = json.loads(fixture.read_text(encoding="utf-8"))
+        output = {"summary": "offline", "changes": [], "pending_checks": []}
+        with (
+            patch.dict(os.environ, {"BIDPATCH_ENABLE_LEGACY_ANALYZE": "true", "OPENAI_API_KEY": "offline"}),
+            patch("agent.api.analyze", return_value=output) as analyze,
+        ):
+            for host in ("127.0.0.1", "::1"):
+                with self.subTest(host=host), TestClient(self.create_app(), client=(host, 12345)) as client:
+                    response = client.post("/analyze", json=payload)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), output)
+                    self.assertEqual(client.post(ANALYSES_PATH, json=REVISION).status_code, 401)
+                    self.assertEqual(client.get(f"{ANALYSES_PATH}/unknown").status_code, 401)
+            for host, forwarded in (
+                ("192.0.2.1", {}),
+                ("testclient", {}),
+                ("192.0.2.1", {"X-Forwarded-For": "127.0.0.1"}),
+                ("127.0.0.1", {"X-Forwarded-For": "127.0.0.1"}),
+                ("::1", {"Forwarded": "for=192.0.2.1"}),
+                ("127.0.0.1", {"X-Real-IP": "192.0.2.1"}),
+            ):
+                with self.subTest(host=host, headers=forwarded), TestClient(
+                    self.create_app(), client=(host, 12345)
+                ) as client:
+                    denied = client.post("/analyze", json=payload, headers=forwarded)
+                    self.assertEqual(denied.status_code, 403)
+            self.assertEqual(analyze.call_count, 2)
 
     def test_other_work_types_have_distinct_result_contracts(self):
         expected = {
@@ -351,6 +394,54 @@ class AnalysisApiTests(unittest.TestCase):
             self.assertEqual(response["checklistItems"][1]["dueAt"], "2026-12-18T17:00:00+09:00")
             self.assertEqual(response["submissionUnits"], [])
             create_agent.assert_called_once()
+
+    def test_technical_change_without_a_checklist_link_is_not_saved_as_a_success(self):
+        fixture = Path(__file__).parents[1] / "examples" / "notice-change.json"
+        data = json.loads(fixture.read_text())
+        # Only the technical requirement changes, so a deadline guard cannot catch this.
+        data["current"]["documents"][0]["blocks"][0] = data["previous"]["documents"][0]["blocks"][0]
+        path = self.path.with_suffix(".json")
+        path.write_text(json.dumps(data))
+        reads = []
+
+        def make_agent(**options):
+            list_documents, read_document = options["tools"]
+
+            def invoke(_):
+                refs = {}
+                for doc in list_documents():
+                    page = read_document(doc["source"], doc["document_id"])
+                    reads.append(doc["source"])
+                    block = page["blocks"][1]
+                    refs[doc["source"]] = {
+                        "noticeVersionId": "nv_01" if doc["source"] == "previous" else "nv_02",
+                        "attachmentId": None, "location": block["locator"], "excerpt": block["text"],
+                    }
+                result = sample_revision().model_dump()
+                result["changes"] = [{
+                    "category": "REQUIREMENT", "kind": "UPDATED", "summary": "접근성 기준 변경",
+                    "beforeEvidence": [refs["previous"]], "afterEvidence": [refs["current"]],
+                    "previousItemIds": [], "newItemPositions": [],
+                }]
+                return {"structured_response": result}
+
+            return SimpleNamespace(invoke=invoke)
+
+        with (
+            patch.dict(os.environ, {"BIDPATCH_INPUT_SOURCE": "manifest", "OPENAI_API_KEY": "offline",
+                                    "BIDPATCH_NOTICE_MANIFEST": "", "BIDPATCH_REVISION_FIXTURE": str(path)}),
+            patch("deepagents.create_deep_agent", side_effect=make_agent),
+            patch("deepagents.register_harness_profile"),
+            patch("langchain_openai.ChatOpenAI"),
+            TestClient(self.create_app()) as client,
+        ):
+            accepted = client.post(ANALYSES_PATH, json=REVISION, headers=headers("omitted-technical"))
+            status = wait_for_status(client, accepted.headers["Location"], "FAILED")
+            self.assertEqual(reads, ["previous", "current"])
+            self.assertIsNone(status["result"])
+            self.assertEqual(status["failure"]["code"], "ANALYSIS_FAILED")
+            self.assertIn("재검토", status["failure"]["detail"])
+            self.assertIn("체크리스트 항목이 누락", status["failure"]["detail"])
 
     def test_wrong_result_target_is_rejected(self):
         def run_job(_):

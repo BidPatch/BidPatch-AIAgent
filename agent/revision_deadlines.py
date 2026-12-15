@@ -1,37 +1,14 @@
-"""Check deadline changes that can be established from explicit notice-body schedules."""
+"""Check deadline changes that can be established from notice documents and official metadata."""
 
-import re
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
+from .analysis import Snapshot, prepare_document_for_reading
 from .contracts import ChecklistItem, NoticeEvidence, RevisionResult
-from .notice_loader import RevisionDocuments
+from .deadline_text import cites_time, filing_dates, filing_subjects
+from .notice_loader import BID_DEADLINE_LOCATION, SEOUL_TIME, InitialChecklistDocuments, RevisionDocuments
 from .notice_result_validation import EvidenceText
-
-
-SEOUL_TIME = timezone(timedelta(hours=9))
-SUBMISSION_SUBJECTS = {
-    "proposal": r"(?:기술\s*)?제안서",
-    "price": r"가격\s*(?:입찰(?:서)?|투찰)",
-    "joint": r"공동\s*수급(?:\s*표준)?\s*협정서",
-    "documents": r"(?:입찰|제출)\s*서류",
-}
-SUBJECT = "|".join(f"(?P<{kind}>{pattern})" for kind, pattern in SUBMISSION_SUBJECTS.items())
-SUBJECT_PATTERN = re.compile(SUBJECT)
-LIST_PREFIX = re.compile(r"^\s*(?:(?:\d+(?:[-.]\d+)*[.)]?|[○●□■·-])\s+)?")
-SECTION = re.compile(rf"(?:{SUBJECT})\s*제출\s*[:：]?")
-SCHEDULE = re.compile(
-    rf"(?:(?:{SUBJECT})\s*)?제출\s*(?:마감\s*(?:일시|일|기한)?|기한|기간)"
-    r"\s*(?:은|는|[:：|])?\s*(?P<schedule>\d.*)"
-)
-DATE_TIME = re.compile(
-    r"(?:(?P<year>\d{4})\s*(?:[./-]|년)\s*)?"
-    r"(?P<month>\d{1,2})\s*(?:[./-]|월)\s*(?P<day>\d{1,2})\s*(?:일|\.)?"
-    r"(?:\s*\([월화수목금토일](?:요일)?\))?(?:\s*(?P<hour>\d{1,2}):(?P<minute>\d{2}))?"
-)
-RANGE_SEPARATOR = re.compile(r"\s*(?:[~∼～]|부터)\s*")
-SCHEDULE_SUFFIX = re.compile(r"\s*(?:까지(?:입니다)?|입니다|임)?\.?$")
 
 
 @dataclass(frozen=True)
@@ -39,78 +16,62 @@ class Deadline:
     time: datetime
     location: str
     date_text: str
+    attachment_id: str | None
 
 
-def _schedule_end(schedule: str) -> tuple[datetime, str] | None:
-    dates = RANGE_SEPARATOR.split(SCHEDULE_SUFFIX.sub("", schedule.strip()))
-    if len(dates) > 2:
-        return None
-    end = DATE_TIME.fullmatch(dates[-1])
-    if end is None or end["hour"] is None:
-        return None
-    start = DATE_TIME.fullmatch(dates[0]) if len(dates) == 2 else None
-    if len(dates) == 2 and start is None:
-        return None
-    year = end["year"] or (start["year"] if start else None)
-    if year is None:
-        return None
-    try:
-        due = datetime(int(year), int(end["month"]), int(end["day"]),
-                       int(end["hour"]), int(end["minute"]), tzinfo=SEOUL_TIME)
-        if start is not None:
-            beginning = datetime(int(start["year"] or year), int(start["month"]), int(start["day"]),
-                                 int(start["hour"] or 0), int(start["minute"] or 0), tzinfo=SEOUL_TIME)
-            if beginning > due:
-                return None
-    except ValueError:
-        return None
-    return due, end[0]
-
-
-def _body_deadlines(version_id: str, excerpts: EvidenceText) -> dict[str, list[Deadline]]:
+def _deadlines(
+    version_id: str, snapshot: Snapshot, attachments: dict[str, str | None], excerpts: EvidenceText
+) -> dict[str, list[Deadline]]:
     deadlines: dict[str, list[Deadline]] = defaultdict(list)
-    for (version, attachment, location), text in excerpts.items():
-        if version != version_id or attachment is not None:
-            continue
-        section = None
-        for line in text.splitlines():
-            line = LIST_PREFIX.sub("", line).strip()
-            if not line:
+    # The order in which the agent called its tools need not be the document order.
+    for document in snapshot.documents:
+        attachment = attachments[document.document_id]
+        blocks = []
+        for block in prepare_document_for_reading(document).blocks:
+            location = block.locator
+            text = excerpts.get((version_id, attachment, location), "")
+            if attachment is None and location == BID_DEADLINE_LOCATION:
+                date_text = text.removeprefix("입찰 마감일시 ").removesuffix(" (한국시간)")
+                time = datetime.fromisoformat(date_text)
+                time = time.astimezone(SEOUL_TIME) if time.tzinfo else time.replace(tzinfo=SEOUL_TIME)
+                deadlines["official"].append(Deadline(time, location, date_text, None))
                 continue
-            row = SCHEDULE.fullmatch(line)
-            if row:
-                kind = next((subject for subject in SUBMISSION_SUBJECTS if row[subject]), section)
-                due = _schedule_end(row["schedule"])
-                if kind and due:
-                    deadlines[kind].append(Deadline(due[0], location, due[1]))
-            header = SECTION.fullmatch(line)
-            section = header.lastgroup if header else None
+            blocks.append((location, text))
+        for field in filing_dates(blocks):
+            if not field.subject:
+                continue
+            if field.value is None:
+                raise ValueError(f"{document.name} {field.location}의 제출 마감일시를 확인해 주세요.")
+            if isinstance(field.value, datetime):
+                deadlines[field.subject].append(Deadline(field.value, field.location, field.literal, attachment))
 
-    # A body can quote several revisions or several lots. Compare only dates with one value per kind.
-    return {kind: rows for kind, rows in deadlines.items() if len({row.time for row in rows}) == 1}
+    # Multiple lots or a quotation of an old date in one source are ambiguous.
+    # Disagreeing explicit deadlines across sources require reconciliation.
+    unique = {}
+    for kind, rows in deadlines.items():
+        if len({row.time for row in rows}) == 1:
+            unique[kind] = rows
+        elif len({row.attachment_id for row in rows}) > 1:
+            raise ValueError("같은 서류의 제출 마감일이 공고 자료마다 다릅니다. 적용 기한을 확인해 주세요.")
+    return unique
 
 
 def _cites_date(refs: list[NoticeEvidence], rows: list[Deadline], version_id: str) -> bool:
     for ref in refs:
-        if ref.noticeVersionId != version_id or ref.attachmentId is not None:
+        if ref.noticeVersionId != version_id:
             continue
         quote = " ".join(ref.excerpt.split())
         for row in rows:
-            if ref.location != row.location:
+            if ref.attachmentId != row.attachment_id or ref.location != row.location:
                 continue
             date_text = " ".join(row.date_text.split())
-            if date_text in quote:
-                return True
-            # A citation can omit the year when it appeared at the start of a range or full date.
-            if quote in date_text and (match := DATE_TIME.fullmatch(quote)) and match["hour"] is not None:
+            if cites_time(quote, date_text):
                 return True
     return False
 
 
 def _matches_kind(item: ChecklistItem, kind: str, current: dict[str, list[Deadline]]) -> bool:
-    subjects = {match.lastgroup for match in SUBJECT_PATTERN.finditer(item.title)}
-    if not subjects:
-        subjects = {match.lastgroup for name in item.requiredDocuments for match in SUBJECT_PATTERN.finditer(name)}
+    subjects = filing_subjects(item.title, item.requiredDocuments)
     if not subjects or kind in subjects:
         return True
     if kind != "documents":
@@ -120,9 +81,37 @@ def _matches_kind(item: ChecklistItem, kind: str, current: dict[str, list[Deadli
                for subject in subjects & {"proposal", "price"})
 
 
+def _validate_item_deadlines(items: list[ChecklistItem], current: dict[str, list[Deadline]]) -> None:
+    """Check even an unchanged subject's deadline when other dates move."""
+    for item in items:
+        if item.dueAt is None or not item.evidence:
+            continue
+        subjects = filing_subjects(item.title, item.requiredDocuments)
+        if not subjects:
+            continue
+        if all(ref.attachmentId is None and ref.location == BID_DEADLINE_LOCATION for ref in item.evidence):
+            raise ValueError("공식 입찰 마감 정보만으로 개별 서류의 제출 기한을 지정할 수 없습니다.")
+        # A mixed citation cannot supersede a separately stated deadline. Do not
+        # assign official or other subjects' times to unresolved or relative dates.
+        for subject in subjects:
+            rows = current.get(subject)
+            if rows and item.dueAt != rows[0].time:
+                raise ValueError(
+                    f"체크리스트 {item.position}번 제출 기한이 {rows[0].location}에 명시된 해당 서류의 "
+                    f"마감({rows[0].time.isoformat()})과 다릅니다."
+                )
+
+
+def validate_initial_deadlines(
+    items: list[ChecklistItem], documents: InitialChecklistDocuments, excerpts: EvidenceText,
+) -> None:
+    current = _deadlines(documents.noticeVersionId, documents.current, documents.attachments, excerpts)
+    _validate_item_deadlines(items, current)
+
+
 def validate_notice_deadline_changes(result: RevisionResult, documents: RevisionDocuments, excerpts: EvidenceText) -> None:
-    previous = _body_deadlines(documents.fromVersionId, excerpts)
-    current = _body_deadlines(documents.toVersionId, excerpts)
+    previous = _deadlines(documents.fromVersionId, documents.previous, documents.attachments, excerpts)
+    current = _deadlines(documents.toVersionId, documents.current, documents.attachments, excerpts)
     checklist = documents.previousChecklist
     previous_items = checklist.items if checklist is not None and checklist.status == "READY" else []
     for kind, before in previous.items():
@@ -137,11 +126,12 @@ def validate_notice_deadline_changes(result: RevisionResult, documents: Revision
         matched_changes = [
             change for change in result.changes
             if change.category == "DEADLINE" and change.kind == "UPDATED"
-            and updated_positions.intersection(change.newItemPositions)
+            and (updated_positions.intersection(change.newItemPositions)
+                 or (kind == "official" and not change.newItemPositions))
             and _cites_date(change.beforeEvidence, before, documents.fromVersionId)
             and _cites_date(change.afterEvidence, after, documents.toVersionId)
         ]
-        expected = after[0].time.strftime("%Y-%m-%d %H:%M %z")
+        expected = after[0].time.strftime("%Y-%m-%d %H:%M:%S %z")
         if not matched_changes:
             raise ValueError(f"공고 원문에서 확인한 제출 마감 변경({expected})이 변경 내역 또는 최신 체크리스트에 빠졌습니다.")
 
@@ -157,3 +147,5 @@ def validate_notice_deadline_changes(result: RevisionResult, documents: Revision
         for item in result.checklistItems:
             if item.previousItemId in affected_ids and (item.previousItemId, item.position) not in covered_links:
                 raise ValueError(f"이전 요건 '{item.previousItemId}'을 이어받은 항목에 새 제출 마감({expected})이 연결되지 않았습니다.")
+
+    _validate_item_deadlines(result.checklistItems, current)

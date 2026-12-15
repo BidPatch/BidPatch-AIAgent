@@ -23,7 +23,7 @@ class DocumentParseError(ValueError):
 def parse_document(
     data: bytes, file_name: str, *, require_pdf_text_on_content_pages: bool = False
 ) -> list[DocumentBlock]:
-    """Extract PDF page text or DOCX body paragraphs and table rows."""
+    """Extract PDF pages or DOCX paragraphs and tables, including headers and footers."""
     suffix = Path(file_name).suffix.lower()
     if suffix not in {".pdf", ".docx"}:
         raise DocumentParseError("UNSUPPORTED_DOCUMENT_FORMAT", "PDF와 DOCX 파일을 읽을 수 있습니다.")
@@ -53,10 +53,21 @@ def _parse_pdf(content: BytesIO, require_text_on_content_pages: bool) -> list[Do
     blocks = []
     for number, page in enumerate(reader.pages, start=1):
         page_text = page.extract_text().strip()
+        page_contents = page.get_contents()
         if page_text:
-            blocks.append(DocumentBlock(locator=f"{number}쪽", text=page_text))
+            # Embedded scans can coexist with a machine-readable page number.
+            resources = page.get("/Resources")
+            objects = resources.get_object().get("/XObject") if resources else None
+            images = objects.get_object() if objects else {}
+            has_image = page_contents is not None and any(
+                operator == b"INLINE IMAGE" or (
+                    operator == b"Do" and args and args[0] in images
+                    and images[args[0]].get_object().get("/Subtype") == "/Image"
+                )
+                for args, operator in page_contents.operations
+            )
+            blocks.append(DocumentBlock(locator=f"{number}쪽", text=page_text, has_unreadable_content=has_image))
         elif require_text_on_content_pages:
-            page_contents = page.get_contents()
             if page_contents is not None and any(
                 operator in _PDF_PAINT_OPERATORS for _, operator in page_contents.operations
             ):
@@ -67,38 +78,231 @@ def _parse_pdf(content: BytesIO, require_text_on_content_pages: bool) -> list[Do
     return blocks
 
 
+def _hidden_run_checker(document, w: str):
+    """Resolve Word's vanish toggle in styles and its explicit override on a run."""
+    styles = document.styles.element
+    by_id = {style.get(w + "styleId"): style for style in styles.findall(w + "style")}
+    off = {"0", "false", "off"}
+    defaults = {
+        style.get(w + "type"): key for key, style in by_id.items()
+        if style.get(w + "default", "0") not in off
+    }
+
+    def vanish(node):
+        flag = node.find(w + "rPr/" + w + "vanish")
+        return None if flag is None else flag.get(w + "val", "1") not in off
+
+    default_props = styles.find(w + "docDefaults/" + w + "rPrDefault")
+    default_hidden = default_props is not None and bool(vanish(default_props))
+    # A document may define hundreds of styles but never use hidden text.
+    has_style_vanish = styles.find(".//" + w + "vanish") is not None
+    toggles = {}
+
+    def style_toggle(style_id):
+        if style_id in toggles:
+            return toggles[style_id]
+        seen = set()
+        key, toggle = style_id, False
+        while key in by_id:
+            if key in seen:
+                return None  # Invalid inheritance. Do not trust this run as visible text.
+            seen.add(key)
+            style = by_id[key]
+            if vanish(style):
+                toggle = not toggle
+            parent = style.find(w + "basedOn")
+            if parent is None:
+                break
+            key = parent.get(w + "val")
+        toggles[style_id] = toggle
+        return toggle
+
+    def is_hidden(run):
+        explicit = vanish(run)
+        if explicit is not None:
+            return explicit
+        if not has_style_vanish:
+            return False
+        hidden = default_hidden
+        for kind, container, property_tag in (
+            ("table", next(run.iterancestors(w + "tbl"), None), "tbl"),
+            ("paragraph", next(run.iterancestors(w + "p"), None), "p"),
+            ("character", run, "r"),
+        ):
+            if container is None:
+                continue
+            ref = container.find(w + property_tag + "Pr/" + w + property_tag + "Style")
+            toggle = style_toggle(ref.get(w + "val") if ref is not None else defaults.get(kind))
+            if toggle is None:
+                return True
+            if toggle:
+                hidden = not hidden
+        return hidden
+
+    return is_hidden
+
+
 def _parse_docx(content: BytesIO) -> list[DocumentBlock]:
     from docx import Document
-    from docx.table import _Cell, _Row
-    from docx.text.paragraph import Paragraph
+    from docx.oxml.ns import nsmap
 
-    def cell_text(cell: _Cell) -> str:
+    w = "{" + nsmap["w"] + "}"
+    m = "{" + nsmap["m"] + "}"
+    document = Document(content)
+    hidden = _hidden_run_checker(document, w)
+    mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+    wrappers = {w + name for name in ("ins", "moveTo", "customXml", "smartTag", "r", "hyperlink", "fldSimple")}
+    unsupported = {w + name for name in (
+        "object", "altChunk", "subDoc", "control", "contentPart", "sym", "footnoteReference", "endnoteReference",
+    )}
+    unsupported.update({
+        m + "t", "{" + nsmap["a"] + "}t", "{" + nsmap["a"] + "}blip",
+        "{urn:schemas-microsoft-com:vml}imagedata",
+    })
+    separators = {w + "tab": "\t", w + "ptab": "\t", w + "br": "\n", w + "cr": "\n", w + "noBreakHyphen": "-"}
+    block_tags = {w + "p", w + "tbl"}
+    box = w + "txbxContent"
+    inline_tags = {w + "t", box, m + "oMath", *separators}
+    # The same w:tab is formatting metadata inside paragraph properties.
+    content_tags = unsupported | {w + "t", w + "drawing", w + "pict", box, m + "oMath"}
+    incomplete = False
+    # NUL cannot occur in XML. Split on it before constructing any quotable text.
+    gap = "\0"
+
+    def skip_unreadable(tags):
+        nonlocal incomplete
+        incomplete = True
+        if tags is inline_tags:
+            yield None
+
+    def linear_math(formula):
+        # Fractions, superscripts, etc. cannot be safely flattened into an expression.
         parts = []
-        for element in cell.iter_inner_content():
-            if isinstance(element, Paragraph):
-                parts.append(element.text.strip())
+        for run in formula:
+            if run.tag != m + "r" or hidden(run):
+                return None
+            for child in run:
+                if child.tag == m + "t":
+                    parts.append(child.text or "")
+                elif child.tag not in (m + "rPr", w + "rPr"):
+                    return None
+        return "".join(parts).strip() or None
+
+    def visible(parent, tags, *, in_shape=False):
+        """Walk Word's current content only, stopping at each requested structural boundary."""
+        for node in parent:
+            tag = node.tag
+            if tag in (w + "del", w + "moveFrom"):
+                continue
+            if tag == w + "tr" and node.find(w + "trPr/" + w + "del") is not None:
+                continue
+            if tag == w + "tc" and node.find(w + "tcPr/" + w + "cellDel") is not None:
+                continue
+            if tag == w + "r" and hidden(node):
+                if tags is inline_tags and next(node.iterdescendants(*content_tags, *separators), None) is not None:
+                    yield None
+                continue
+            if tag in tags:
+                yield node
+            elif tag == w + "sdt":
+                placeholder = node.find(w + "sdtPr/" + w + "showingPlcHdr")
+                if placeholder is not None and placeholder.get(w + "val", "1") not in {"0", "false", "off"}:
+                    continue
+                body = node.find(w + "sdtContent")
+                if body is None:
+                    yield from skip_unreadable(tags)
+                else:
+                    yield from visible(body, tags, in_shape=in_shape)
+            elif tag == mc + "AlternateContent":
+                # Modern shapes and their compatibility fallbacks often encode the same text twice.
+                branches = [n for n in node if n.tag in (mc + "Choice", mc + "Fallback")]
+                if not branches:
+                    yield from skip_unreadable(tags)
+                    continue
+                chosen = next((n for n in branches if n.find(".//" + box) is not None), branches[0])
+                yield from visible(chosen, tags, in_shape=in_shape)
+            elif tag in unsupported:
+                yield from skip_unreadable(tags)
+            elif tag in (w + "drawing", w + "pict"):
+                boxes = list(visible(node, {box}, in_shape=True))
+                if not boxes or box not in tags:
+                    yield from skip_unreadable(tags)
+                else:
+                    yield from boxes
+            elif tag in wrappers or in_shape:
+                yield from visible(node, tags, in_shape=in_shape)
+            elif tag in content_tags or next(node.iterdescendants(*content_tags), None) is not None:
+                # Unknown wrappers can hide text, formulas or images from ordinary traversal.
+                yield from skip_unreadable(tags)
+
+    def paragraph_text(paragraph) -> str:
+        nonlocal incomplete
+        parts = []
+        for node in visible(paragraph, inline_tags):
+            if node is None:
+                parts.append(gap)
+            elif node.tag == m + "oMath":
+                expression = linear_math(node)
+                if expression is None:
+                    incomplete = True
+                    parts.append(gap)
+                else:
+                    parts.append(" " + expression + " ")
+            elif node.tag == box:
+                parts.append("\n" + container_text(node) + "\n")
+            elif node.tag == w + "t":
+                parts.append(node.text or "")
             else:
-                parts.extend(row_text(row) for row in element.rows)
+                parts.append(separators[node.tag])
+        return "".join(parts).strip()
+
+    def container_text(container) -> str:
+        parts = []
+        for node in visible(container, block_tags):
+            if node.tag == w + "p":
+                parts.append(paragraph_text(node))
+            else:
+                parts.extend(row_text(row) for row in visible(node, {w + "tr"}))
         return "\n".join(part for part in parts if part)
 
-    def row_text(row: _Row) -> str:
-        # A cell spanning several columns appears once per column in row.cells.
-        texts = [cell_text(cell) for cell in dict.fromkeys(row.cells)]
-        return " | ".join(texts) if any(texts) else ""
+    def row_text(row) -> str:
+        # Iterate physical cells once. The high-level row.cells expands merged grid positions.
+        texts = [container_text(cell) for cell in visible(row, {w + "tc"})]
+        return " | ".join(texts) if any(text.replace(gap, "").strip() for text in texts) else ""
 
     blocks = []
-    paragraph_number = 0
-    table_number = 0
-    for element in Document(content).iter_inner_content():
-        if isinstance(element, Paragraph):
-            paragraph_number += 1
-            paragraph_text = element.text.strip()
-            if paragraph_text:
-                blocks.append(DocumentBlock(locator=f"본문 문단 {paragraph_number}", text=paragraph_text))
-        else:
-            table_number += 1
-            for number, row in enumerate(element.rows, start=1):
-                text = row_text(row)
-                if text:
-                    blocks.append(DocumentBlock(locator=f"표 {table_number} {number}행", text=text))
+
+    def add_text(locator: str, text: str) -> None:
+        fragments = [part for part in text.split(gap) if part.strip()]
+        for number, part in enumerate(fragments, start=1):
+            location = f"{locator} · 조각 {number}" if len(fragments) > 1 else locator
+            block = DocumentBlock(locator=location, text=part)
+            if gap in text:
+                block.mark_inline_gap()
+            blocks.append(block)
+
+    def extract(container, label: str) -> None:
+        paragraph_number = table_number = 0
+        for node in visible(container, block_tags):
+            if node.tag == w + "p":
+                paragraph_number += 1
+                add_text(f"{label or '본문'} 문단 {paragraph_number}", paragraph_text(node))
+            else:
+                table_number += 1
+                prefix = f"{label} " if label else ""
+                for number, row in enumerate(visible(node, {w + "tr"}), start=1):
+                    add_text(f"{prefix}표 {table_number} {number}행", row_text(row))
+
+    extract(document.element.body, "")
+    for index, section in enumerate(document.sections, start=1):
+        regions = [(section.header, "머리글"), (section.footer, "바닥글")]
+        if section.different_first_page_header_footer:
+            regions.extend([(section.first_page_header, "첫쪽 머리글"), (section.first_page_footer, "첫쪽 바닥글")])
+        if document.settings.odd_and_even_pages_header_footer:
+            regions.extend([(section.even_page_header, "짝수쪽 머리글"), (section.even_page_footer, "짝수쪽 바닥글")])
+        for region, name in regions:
+            if not region.is_linked_to_previous:
+                extract(region._element, f"{index}구역 {name}")
+    if blocks and incomplete and not any(block.has_unreadable_content for block in blocks):
+        blocks[0].has_unreadable_content = True
     return blocks

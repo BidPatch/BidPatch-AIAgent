@@ -120,6 +120,14 @@ class JobStore:
             "failure": json.loads(failure_json) if failure_json is not None else None,
         }
 
+    def fail_incomplete(self, analysis_id: str, failure: dict[str, Any], *, unclaimed: bool) -> None:
+        """Minimal fallback when starting a job or writing its final result failed."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE analysis_jobs SET status = 'FAILED', failure_json = ? WHERE id = ? AND status = ?",
+                (json.dumps(failure, ensure_ascii=False), analysis_id, "QUEUED" if unclaimed else "RUNNING"),
+            )
+
     def succeed(self, analysis_id: str, result: dict[str, Any]) -> None:
         self._save_terminal(analysis_id, result_json=json.dumps(result, ensure_ascii=False))
 
