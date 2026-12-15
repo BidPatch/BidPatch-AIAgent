@@ -4,41 +4,27 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
 
 from .analysis import DEFAULT_MODEL, MAX_PAGE_BLOCKS_JSON_CHARS, AnalysisRequest, DocumentReader, Source
-from .contracts import NoticeEvidence, RevisionChange, RevisionRequest, RevisionResult, StoredChecklistItem
+from .citations import quotes_overlap
+from .contracts import ChecklistItem, NoticeEvidence, RevisionChange, RevisionRequest, RevisionResult, StoredChecklistItem
 from .notice_loader import RevisionDocuments
 from .notice_result_validation import (
     EvidenceText,
+    NoticeCoverageError,
     REVISION_CATEGORIES,
     REVISION_KINDS,
     read_notice_evidence,
     validate_checklist_structure,
     validate_notice_evidence,
 )
+from .prompts import DEADLINE_GUIDANCE
 from .revision_deadlines import validate_notice_deadline_changes
 
 
 PREVIOUS_ITEMS_PER_PAGE = 10
 CHECKLIST_CONTENT_FIELDS = {"title", "applicability", "requiredDocuments", "criteria", "dueAt", "submissionMethod"}
-CLAUSE_BREAK = re.compile(r"([\r\n;。]|[.!?](?=\s|$))")
-SENTENCE_END = re.compile(r"[;。]|[.!?](?=\s|$)|\r?\n\s*\r?\n")
-EXCEPTION_START = re.compile(r"^\s*[※○·*\-]*\s*(?:다만|단|예외(?:로|적으로)?)(?=[,:：，\s]|$)")
-REQUIRED_SUBMISSION = re.compile(
-    r"(?:제출|접수|첨부)(?:해야|하여야|합니다|한다|할것|이필요|가필요"
-    r"|대상(?:입니다|이다|에해당)|의무가?있|필수(?:입니다|이다))"
-)
-WITHDRAWAL_PREFIX = re.compile(
-    r"[0-9]*(?:(?:정정|변경)(?:후|내용)|제출서류|기존|종전|이번(?:정정(?:공고)?|공고)(?:에서|부터|으로))*"
-)
-WITHDRAWAL_SUFFIX = re.compile(
-    r"(?:의|에대한)?(?:제출|접수)?(?:의무|요건|조건)?(?:은|는|을|를|이|가)?"
-    r"(?:이번(?:정정(?:공고)?|공고)(?:에서|부터|으로))?"
-    r"(?:(?:삭제|철회|폐지|면제|제외|대체)(?:함|됨|한다|합니다|된다|됩니다|되었음|되었습니다)?"
-    r"|(?:제출|접수)(?:불필요|할필요가?없(?:음|다|습니다)|하지않아도(?:됨|된다|됩니다)))"
-)
 
 
 class RevisionInputError(ValueError):
@@ -51,15 +37,17 @@ REVISION_PROMPT = """당신은 공공 IT 입찰을 돕는 BidPatch 에이전트�
 2. changes에는 입찰 담당자가 알아야 할 실제 변경을 기록하세요. 요구 내용의 변경은 REQUIREMENT와 UPDATED, 공고명·기관명 등의 일반 정보 변경은 GENERAL을 사용하세요. 변경 전후의 근거를 각각 기록하세요. 한쪽 근거가 해당하지 않으면 빈 목록을 사용하세요. 재제출은 원문에 명시된 경우만 안내하고, 부분 정정에 다시 나오지 않은 조건은 철회로 판단하지 마세요.
 3. checklistItems에는 최신 버전에 적용되는 전체 제출 요건을 작성하세요. 적용 조건, 필요 서류, 검토 기준, 확인된 제출 기한과 제출 방법, 근거를 넣고 position은 1부터 부여하세요. 날짜와 시각을 확정할 수 있을 때 dueAt에 시간대를 포함하세요. newItemPositions는 대응하는 최신 체크리스트의 position을 참조하세요.
 4. submissionUnits에는 원문에서 확인된 제출 단위와 적용 조건, 근거를 넣으세요. 예를 들어 가격입찰서는 PRICE_BID, 공동수급협정서는 JOINT_AGREEMENT입니다. 사용자 제출 상태는 판단 범위에서 제외하세요.
-5. 새로 인용하는 근거는 직접 읽은 위치와 발췌문을 사용하세요. 요청에 포함된 문서 매핑에서 noticeVersionId와 attachmentId를 가져오세요. 공고 본문의 attachmentId는 null입니다.
-6. 공고 본문에서 제출 마감 변경을 확인한 경우 category는 DEADLINE, kind는 UPDATED로 두고 이전과 최신 본문의 날짜·시각을 각각 근거로 인용하세요. 대응하는 최신 체크리스트 position을 newItemPositions에 지정하고, 해당 항목의 dueAt에 최신 날짜·시각·시간대를 사용하고 같은 본문 근거를 포함하세요.
+5. 새로 인용하는 근거는 직접 읽은 위치와 발췌문을 사용하세요. 요청에 포함된 문서 매핑에서 noticeVersionId와 attachmentId를 가져오세요. 공고 본문의 attachmentId는 null입니다. 수량·금액·시각·버전은 숫자를 자르지 말고 온전히 인용하세요. 같은 위치에서 반복되는 표현은 앞뒤 문맥을 함께 인용해 어느 구절인지 특정하세요.
+6. 본문·첨부의 제출 마감 변경은 DEADLINE, UPDATED로 두고 변경 전후의 날짜·시각을 각각 인용하세요. '공고 기본정보 · bid_deadline_at'은 공식 입찰 마감일시(한국시간)이고 attachmentId는 null입니다. 제안서·협정서 마감과 구분하세요. 해당 요건이 있다면 newItemPositions에 지정하고 최신 근거와 시간대가 있는 최신 dueAt을 넣으세요. 입찰 마감 정보만으로 제출 요건을 만들지 마세요.
+7. 본문과 첨부에서 추가·변경된 필수 조건마다 최신 원문 근거와 해당 근거가 있는 최신 요건의 position을 연결하세요. 근거에는 수량, 기준 버전, 비용 부담 등 필수 조건이 포함된 문장이나 표 행을 인용하세요. ADDED에는 최신 근거, UPDATED에는 전후 근거, REMOVED에는 철회를 명시한 최신 근거가 필요합니다. REQUIREMENT의 ADDED·UPDATED에는 최신 체크리스트 항목을 반드시 연결하세요. 분류에 관계없이 각 변경 내역과 연결한 항목 양쪽에 같은 최신 원문 구절을 인용하세요.
+8. 답변 전에 변경된 조항마다 주체, 비용 부담, 부정·예외 조건, 규격의 이전 값과 새 값을 대조하세요. 앞뒤 문단과 표의 조건을 확인하고 조건부 면제와 전체 철회를 구분하세요. 변경 요약과 최신 검토 기준이 원문과 일치하는지, 빠뜨린 의무가 없는지 확인하세요.
 """
 
 PREVIOUS_CHECKLIST_PROMPT = """read_previous_checklist로 이전에 저장된 요건을 끝까지 읽고 모든 이전 항목의 처리 결과를 명시하세요.
 - 유지하거나 일대일로 수정한 항목은 새 체크리스트의 previousItemId로 연결하세요. 부분 정정으로 바뀌지 않은 항목은 제목, 적용 조건, 서류, 기준, 기한, 제출 방법과 저장된 원문 근거를 그대로 복사하세요. 내용이 달라진 항목은 이전 항목 ID와 최신 position을 연결한 UPDATED에 전후 근거를 함께 남기세요. 직전 부분 정정에 이전 조건이 다시 나오지 않았다면 해당 이전 체크리스트 항목에 저장된 원문 근거를 beforeEvidence에 그대로 복사하세요. 같은 이전 ID를 여러 새 항목에 지정하지 마세요.
 - 여러 항목으로 나누거나 합쳤다면 하나의 UPDATED 변경에 previousItemIds와 newItemPositions를 모두 연결하고 이전·최신 원문 근거를 함께 인용하세요.
 - 이전 항목이 철회된 경우 REMOVED 변경에 previousItemIds를 명시하고 newItemPositions는 비워 두세요. afterEvidence에는 해당 요건의 이름과 철회·폐지·제출 의무 삭제 등이 명시된 최신 원문 구절을 인용하세요. 조건부 면제처럼 일부에 적용되는 변경은 철회가 아닌 수정입니다.
-이전에 없던 항목의 previousItemId는 null로 두고 연결할 이전 ID가 없는 변경의 previousItemIds는 빈 목록으로 두세요. 신규·변경 요건의 새 근거는 비교 대상 공고 원문에서 읽으세요."""
+이전에 없던 항목의 previousItemId는 null로 두고 연결할 이전 ID가 없는 변경의 previousItemIds는 빈 목록으로 두세요. 신규·변경 요건에는 최신 공고에서 직접 읽은 근거를 포함하세요."""
 NO_PREVIOUS_CHECKLIST_PROMPT = """이전 체크리스트를 사용할 수 없습니다. previousItemId는 null로 두고 previousItemIds는 빈 목록으로 두세요."""
 
 
@@ -85,45 +73,41 @@ def _load_fixture(request: RevisionRequest, fixture_path: str | Path) -> Revisio
     return fixture
 
 
-def _compacted_clause(text: str) -> str:
-    return "".join(character for character in text if character.isalnum()).casefold()
-
-
-def _has_withdrawal_evidence(
-    item: StoredChecklistItem, change: RevisionChange, excerpts: EvidenceText, next_blocks: EvidenceText
-) -> bool:
-    title = re.sub(r"\s*(?:제출|접수)\s*(?:의무|요건)?\s*$", "", item.title).strip()
-    if not title:
+def _shares_citation(left: NoticeEvidence, right: NoticeEvidence, excerpts: EvidenceText) -> bool:
+    """Match the quoted spans in the actual source, even when neither quote contains the other."""
+    key = (left.noticeVersionId, left.attachmentId, left.location)
+    if key != (right.noticeVersionId, right.attachmentId, right.location):
         return False
-    label = r"\s*".join(re.escape(part) for part in title.split())
-    target = re.compile(rf"(?<!\w){label}", re.IGNORECASE)
-    short_name = re.search(r"(?:협정서|입찰서|제안서|신청서|확인서|증명서)$", title)
-    exception_target = re.compile(r"(?<!\w)" + short_name[0]) if short_name else target
-    for reference in change.afterEvidence:
-        excerpt = _compacted_clause(reference.excerpt)
-        key = (reference.noticeVersionId, reference.attachmentId, reference.location)
-        clauses = CLAUSE_BREAK.split(excerpts[key])
-        for index in range(0, len(clauses), 2):
-            clause = clauses[index]
-            for match in target.finditer(clause):
-                prefix = _compacted_clause(clause[:match.start()])
-                suffix = _compacted_clause(clause[match.end():])
-                if (WITHDRAWAL_PREFIX.fullmatch(prefix) and WITHDRAWAL_SUFFIX.fullmatch(suffix)
-                        and _compacted_clause(clause[match.start():]) in excerpt):
-                    # A nearby exception can preserve applicability even when the cited sentence ends before it.
-                    following = "".join(clauses[index + 2:]).strip() or next_blocks.get(key, "")
-                    exception = SENTENCE_END.split(following, maxsplit=1)[0]
-                    if (EXCEPTION_START.match(exception)
-                            and (target.search(exception) or exception_target.search(exception))
-                            and REQUIRED_SUBMISSION.search(_compacted_clause(exception))):
-                        continue
-                    return True
-    return False
+    return quotes_overlap(excerpts.get(key, ""), left.excerpt, right.excerpt)
+
+
+def _validate_change_links(change: RevisionChange, items: dict[int, ChecklistItem], excerpts: EvidenceText) -> None:
+    if not change.afterEvidence:
+        raise NoticeCoverageError("변경 내역에는 최신 공고의 원문 근거가 필요합니다.")
+    if change.kind == "UPDATED" and not change.beforeEvidence:
+        raise NoticeCoverageError("수정된 항목에는 변경 전 원문 근거가 필요합니다.")
+    if change.kind == "ADDED" and change.previousItemIds:
+        raise NoticeCoverageError("신규 요건은 이전 체크리스트 항목을 대체할 수 없습니다.")
+    if change.kind == "REMOVED":
+        if change.newItemPositions:
+            raise NoticeCoverageError("철회된 요건을 최신 체크리스트에 연결할 수 없습니다.")
+        return
+    if change.category == "REQUIREMENT" and not change.newItemPositions:
+        raise NoticeCoverageError("변경 요건에 연결된 최신 체크리스트 항목이 누락되었습니다.")
+    # General notices can have no checklist effect. Any explicit link to
+    # an added/updated item, regardless of category, needs current evidence.
+    for position in change.newItemPositions:
+        if not any(
+            _shares_citation(ref, after, excerpts) for ref in items[position].evidence for after in change.afterEvidence
+        ):
+            raise NoticeCoverageError(
+                f"변경 요건과 체크리스트 {position}번에 공통된 최신 원문 근거가 필요합니다. "
+                "같은 문장이나 표 행에서 공통 구절과 앞뒤 문맥을 함께 인용해 주세요."
+            )
 
 
 def _validate_previous_item_coverage(
-    result: RevisionResult, previous_items: dict[str, StoredChecklistItem], excerpts: EvidenceText,
-    next_blocks: EvidenceText,
+    result: RevisionResult, previous_items: dict[str, StoredChecklistItem],
 ) -> None:
     carried = {item.previousItemId for item in result.checklistItems if item.previousItemId is not None}
     replaced: set[str] = set()
@@ -137,11 +121,8 @@ def _validate_previous_item_coverage(
                     and (len(previous_ids) > 1 or len(change.newItemPositions) > 1)):
                 replaced.update(previous_ids)
         if change.kind == "REMOVED" and previous_ids:
-            if change.newItemPositions or removed.intersection(previous_ids):
-                raise ValueError("철회한 이전 요건은 최신 항목에 연결하거나 중복 철회할 수 없습니다.")
-            for item_id in previous_ids:
-                if not _has_withdrawal_evidence(previous_items[item_id], change, excerpts, next_blocks):
-                    raise ValueError(f"이전 요건 '{item_id}'의 철회를 뒷받침하는 최신 공고 원문이 필요합니다.")
+            if removed.intersection(previous_ids):
+                raise ValueError("이전 요건을 중복 철회할 수 없습니다.")
             removed.update(previous_ids)
 
     updated = {item_id for change in result.changes if change.kind == "UPDATED" for item_id in change.previousItemIds}
@@ -189,7 +170,8 @@ def _validate_result(
 
     previous_checklist = documents.previousChecklist
     previous_items: dict[str, StoredChecklistItem] = {}
-    if previous_checklist is not None and previous_checklist.status == "READY":
+    has_previous = previous_checklist is not None and previous_checklist.status == "READY"
+    if has_previous:
         previous_items = {item.id: item for item in previous_checklist.items}
         if previous_items.keys() - (read_previous_item_ids or set()):
             raise ValueError("저장된 이전 체크리스트가 있으면 모든 항목을 끝까지 읽어야 합니다.")
@@ -231,13 +213,19 @@ def _validate_result(
     references.extend(_fresh_checklist_references(result, previous_items))
     references.extend(ref for unit in result.submissionUnits for ref in unit.evidence)
     validate_notice_evidence(references, excerpts)
-    next_blocks = {
-        (documents.toVersionId, documents.attachments[document_id], block.locator): following.text
-        for (source, document_id), document in reader.documents.items() if source == "current"
-        for block, following in zip(document.blocks, document.blocks[1:])
-    }
-    _validate_previous_item_coverage(result, previous_items, excerpts, next_blocks)
-    validate_notice_deadline_changes(result, documents, excerpts)
+    _validate_previous_item_coverage(result, previous_items)
+    try:
+        validate_notice_deadline_changes(result, documents, excerpts)
+    except ValueError as exc:
+        raise NoticeCoverageError(str(exc)) from exc
+    for change in result.changes:
+        _validate_change_links(change, items_by_position, excerpts)
+    # Without a prior checklist, an unlinked item may still be an unchanged
+    # obligation from the original notice omitted from a partial correction.
+    if has_previous:
+        for item in result.checklistItems:
+            if item.previousItemId is None and not any(ref.noticeVersionId == result.toVersionId for ref in item.evidence):
+                raise NoticeCoverageError(f"신규 체크리스트 {item.position}번에 최신 원문 근거가 필요합니다.")
 
 
 def analyze_revision(
@@ -266,6 +254,7 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
     tools = [reader.list_documents, reader.read_document]
     prompt = (
         REVISION_PROMPT
+        + DEADLINE_GUIDANCE
         + f"\n허용된 category는 {', '.join(sorted(REVISION_CATEGORIES))}입니다. "
         + f"허용된 kind는 {', '.join(sorted(REVISION_KINDS))}입니다.\n"
     )
@@ -315,12 +304,14 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
             "document_id": document_id,
             "noticeVersionId": versions[source],
             "attachmentId": documents.attachments[document_id],
+            "duplicateAttachmentIds": documents.duplicate_attachment_ids.get(document_id, []),
         }
         for source, document_id in reader.documents
     ]
     instructions = (
         f"이전 버전 ID {documents.fromVersionId}\n"
         f"최신 버전 ID {documents.toVersionId}\n"
+        "같은 원본을 가리키는 duplicateAttachmentIds는 참고용입니다. 인용할 때는 대표 attachmentId를 사용하세요.\n"
         f"근거 문서 식별자 {json.dumps(identity, ensure_ascii=False)}"
     )
     state = agent.invoke({"messages": [{"role": "user", "content": instructions}]})

@@ -3,14 +3,13 @@
 import logging
 import os
 import secrets
-import sqlite3
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi import Path as PathParameter
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -29,12 +28,15 @@ from .contracts import (
     InitialChecklistRequest,
     RevisionRequest,
 )
+from .database_input import DatabaseInputError, configured_mysql_source
 from .initial_checklist import analyze_initial_checklist
 from .job_store import IdempotencyConflict, JobStore
 from .notice_loader import NoticeInputError, load_initial_checklist_documents, load_revision_documents
+from .notice_result_validation import NoticeCoverageError
 from .review import analyze_document_review
 from .review_loader import ReviewInputError, load_review_input
 from .revision import RevisionInputError, analyze_revision, analyze_revision_documents
+from .worker import JobWorker, Outcome
 
 
 ANALYSES_PATH = "/internal/v1/analyses"
@@ -45,9 +47,9 @@ logger = logging.getLogger(__name__)
 
 
 class AnalysisJobError(Exception):
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str, *, retryable: bool = False) -> None:
         super().__init__(detail)
-        self.failure = AnalysisFailure(code=code, detail=detail, retryable=False)
+        self.failure = AnalysisFailure(code=code, detail=detail, retryable=retryable)
 
 
 def configured_model() -> str:
@@ -56,7 +58,26 @@ def configured_model() -> str:
     return os.environ.get("BIDPATCH_MODEL", DEFAULT_MODEL)
 
 
+def run_mysql_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
+    try:
+        source = configured_mysql_source()
+        if isinstance(request, InitialChecklistRequest):
+            return analyze_initial_checklist(source.load_initial_checklist(request), model_name=configured_model())
+        if isinstance(request, RevisionRequest):
+            return analyze_revision_documents(source.load_revision(request), model_name=configured_model())
+        return analyze_document_review(source.load_review(request), model_name=configured_model())
+    except DatabaseInputError as exc:
+        raise AnalysisJobError(exc.code, str(exc), retryable=exc.retryable) from exc
+    except (NoticeInputError, ReviewInputError) as exc:
+        raise AnalysisJobError(exc.code, str(exc)) from exc
+
+
 def run_local_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
+    input_source = os.environ.get("BIDPATCH_INPUT_SOURCE", "manifest")
+    if input_source == "mysql":
+        return run_mysql_analysis(request)
+    if input_source != "manifest":
+        raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "BIDPATCH_INPUT_SOURCE에는 manifest 또는 mysql을 사용해 주세요.")
     document_root = os.environ.get("BIDPATCH_DOCUMENT_ROOT") or None
     if isinstance(request, DocumentReviewRequest):
         review_manifest_path = os.environ.get("BIDPATCH_REVIEW_MANIFEST")
@@ -105,15 +126,16 @@ def create_app(
     *,
     job_db: str | Path | None = None,
     service_token: str | None = None,
+    job_timeout_seconds: float | None = None,
     run_job: Callable[[AnalysisJobRequest], AnalysisJobResult] = run_local_analysis,
 ) -> FastAPI:
     store = JobStore(job_db or os.environ.get("BIDPATCH_AGENT_JOB_DB") or DEFAULT_JOB_DB)
 
-    def execute_job(analysis_id: str) -> None:
-        payload = store.claim(analysis_id)
-        if payload is None:
-            return
+    timeout = job_timeout_seconds
+    if timeout is None:
+        timeout = float(os.environ.get("BIDPATCH_AGENT_JOB_TIMEOUT_SECONDS", "900"))
 
+    def execute_job(analysis_id: str, payload: dict) -> Outcome:
         try:
             request = request_adapter.validate_python(payload)
             result = RESULT_MODELS[request.type].model_validate(run_job(request))
@@ -123,6 +145,8 @@ def create_app(
                     raise ValueError(f"Analysis result does not match input field {field}.")
         except AnalysisJobError as exc:
             failure = exc.failure
+        except NoticeCoverageError as exc:
+            failure = AnalysisFailure(code="ANALYSIS_FAILED", detail=f"공고 요건 재검토가 필요합니다. {exc}", retryable=False)
         except (APIConnectionError, RateLimitError, InternalServerError):
             failure = AnalysisFailure(code="MODEL_UNAVAILABLE", detail="모델 API 호출에 일시적으로 실패했습니다.", retryable=True)
         except (OpenAIError, ValueError):
@@ -131,15 +155,8 @@ def create_app(
             logger.exception("Unexpected failure in analysis %s", analysis_id)
             failure = AnalysisFailure(code="ANALYSIS_FAILED", detail="분석 작업을 완료할 수 없습니다.", retryable=False)
         else:
-            failure = None
-
-        try:
-            if failure is None:
-                store.succeed(analysis_id, output)
-            else:
-                store.fail(analysis_id, failure.model_dump(mode="json"))
-        except sqlite3.Error:
-            logger.exception("Unable to save the final status for analysis %s", analysis_id)
+            return output
+        return failure
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -151,10 +168,8 @@ def create_app(
                 retryable=True,
             )
             store.fail_interrupted_jobs(interrupted.model_dump(mode="json"))
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bidpatch-analysis") as worker:
+            with JobWorker(store, execute_job, timeout) as worker:
                 application.state.worker = worker
-                for analysis_id in store.queued_ids():
-                    worker.submit(execute_job, analysis_id)
                 yield
 
     application = FastAPI(title="BidPatch Analysis", lifespan=lifespan)
@@ -185,7 +200,7 @@ def create_app(
                 content={"code": "IDEMPOTENCY_CONFLICT", "message": "같은 키로 다른 분석 요청을 접수할 수 없습니다."},
             )
         if created:
-            application.state.worker.submit(execute_job, analysis_id)
+            application.state.worker.wake.set()
         response.headers["Location"] = f"{ANALYSES_PATH}/{analysis_id}"
         return AcceptedAnalysis(analysisId=analysis_id, status="QUEUED")
 
@@ -200,8 +215,23 @@ def create_app(
             raise HTTPException(status_code=404, detail="분석 작업을 찾을 수 없습니다.")
         return AnalysisJobStatus.model_validate(job)
 
-    application.post("/analyze")(analyze_notice)
+    if os.environ.get("BIDPATCH_ENABLE_LEGACY_ANALYZE", "").strip().lower() == "true":
+        application.post("/analyze", dependencies=[Depends(require_direct_loopback)])(analyze_notice)
     return application
+
+
+def require_direct_loopback(request: Request) -> None:
+    """The legacy Spring client is unauthenticated and must connect locally."""
+    forwarded = any(
+        name in {"forwarded", "x-real-ip"} or name.startswith("x-forwarded-")
+        for name in request.headers
+    )
+    try:
+        local = request.client is not None and ip_address(request.client.host).is_loopback
+    except ValueError:
+        local = False
+    if forwarded or not local:
+        raise HTTPException(status_code=403, detail="기존 동기 분석은 로컬 직접 연결만 허용합니다.")
 
 
 def analyze_notice(request: AnalysisRequest) -> AnalysisResult:

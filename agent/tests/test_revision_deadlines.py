@@ -71,6 +71,77 @@ class RevisionDeadlineTests(unittest.TestCase):
                 documents, reader = self.schedule_pair(main, after)
                 _validate_result(empty, documents, reader)
 
+    def test_distinct_docx_blocks_and_attachments_cannot_hide_a_changed_deadline(self):
+        empty = self.result.model_copy(update={"changes": [], "checklistItems": []})
+        for attachment in (False, True):
+            documents, _ = self.schedule_pair("안내", "안내")
+            for snap, day in [(documents.previous, 22), (documents.current, 27)]:
+                doc = snap.documents[0]
+                if attachment:
+                    doc = doc.model_copy(update={"document_id": doc.document_id + "-annex"})
+                    documents.attachments[doc.document_id] = doc.document_id
+                    snap.documents.append(doc)
+                doc.blocks = [DocumentBlock(locator="문단 1", text="제안서 제출"),
+                              DocumentBlock(locator="문단 2", text=f"제출 마감일시 2026-05-{day} 17:00")]
+            reader = DocumentReader(AnalysisRequest(previous=documents.previous, current=documents.current))
+            for key in reader.documents:
+                reader.read_document(*key)
+            with self.subTest(attachment=attachment), self.assertRaisesRegex(ValueError, "제출 마감 변경"):
+                _validate_result(empty, documents, reader)
+            before, after = [
+                NoticeEvidence(noticeVersionId=version, attachmentId=documents.attachments[snap.documents[-1].document_id],
+                               location="문단 2", excerpt=snap.documents[-1].blocks[1].text)
+                for version, snap in [("original", documents.previous), ("revised", documents.current)]
+            ]
+            item = self.item.model_copy(update={"evidence": [after]})
+            change = self.change.model_copy(update={"beforeEvidence": [before], "afterEvidence": [after]})
+            _validate_result(self.result.model_copy(update={"changes": [change], "checklistItems": [item]}),
+                             documents, reader)
+
+    def test_headings_do_not_leak_between_files_and_conflicting_sources_are_not_merged(self):
+        docs, _ = self.schedule_pair("제안서 제출", "제안서 제출")
+        for snap, day in [(docs.previous, 22), (docs.current, 27)]:
+            doc = snap.documents[0]
+            annex = doc.model_copy(update={"document_id": doc.document_id + "-annex", "blocks": [
+                DocumentBlock(locator="1쪽", text=f"제출 마감 2026-05-{day} 17:00")
+            ]})
+            docs.attachments[annex.document_id] = annex.document_id
+            snap.documents.append(annex)
+        def read_all():
+            reader = DocumentReader(AnalysisRequest(previous=docs.previous, current=docs.current))
+            for key in reversed(list(reader.documents)):
+                reader.read_document(*key)
+            return reader
+        empty = self.result.model_copy(update={"changes": [], "checklistItems": []})
+        _validate_result(empty, docs, read_all())
+        docs.current.documents[0].blocks[0].text = "제안서 제출 마감 2026-05-31 17:00"
+        docs.current.documents[1].blocks[0].text = "제안서 제출 마감 2026-05-27 17:00"
+        with self.assertRaisesRegex(ValueError, "자료마다"):
+            _validate_result(empty, docs, read_all())
+
+    def test_official_generic_bid_deadline_is_not_a_proposal_deadline(self):
+        location = "공고 기본정보 · bid_deadline_at"
+        docs, _ = self.schedule_pair("입찰 마감일시 2026-05-22 17:00 (한국시간)",
+                                     "입찰 마감일시 2026-05-27 17:00 (한국시간)")
+        for snap in [docs.previous, docs.current]:
+            snap.documents[0].blocks[0].locator = location
+        reader = DocumentReader(AnalysisRequest(previous=docs.previous, current=docs.current))
+        for key in reader.documents:
+            reader.read_document(*key)
+        def refs(v, snap):
+            return [NoticeEvidence(noticeVersionId=v, attachmentId=None, location=location,
+                                   excerpt=snap.documents[0].blocks[0].text)]
+        empty = self.result.model_copy(update={"changes": [], "checklistItems": []})
+        with self.assertRaisesRegex(ValueError, "제출 마감 변경"):
+            _validate_result(empty, docs, reader)
+        change = self.change.model_copy(update={"newItemPositions": [], "beforeEvidence": refs("original", docs.previous),
+                                                "afterEvidence": refs("revised", docs.current)})
+        _validate_result(empty.model_copy(update={"changes": [change]}), docs, reader)
+        proposal = self.item.model_copy(update={"evidence": change.afterEvidence})
+        with self.assertRaisesRegex(ValueError, "입찰 마감"):
+            _validate_result(self.result.model_copy(update={"changes": [change], "checklistItems": [proposal]}),
+                             docs, reader)
+
     def test_matches_time_even_when_model_represents_it_in_utc(self):
         utc = datetime.fromisoformat("2026-05-27T08:00:00+00:00")
         item = self.item.model_copy(update={"dueAt": utc})

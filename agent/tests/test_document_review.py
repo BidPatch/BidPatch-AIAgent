@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from agent.api import ANALYSES_PATH, create_app
 from agent.contracts import DocumentReviewResult
+from agent.review import ReviewReader, _validate_result
+from agent.review_loader import ReviewInputError, ReviewSource, load_pinned_review
 from test_api import AUTH, headers, wait_for_status
 
 
@@ -65,6 +67,117 @@ class DocumentReviewTests(unittest.TestCase):
         document.add_paragraph(f"유사 사업 수행 실적 {count}건")
         document.save(self.documents / file_name)
         return {"id": f"doc_{count}", "file_name": file_name, "storage_key": file_name}
+
+    def _validate_finding(self, status, *, action=None, read_limit=None, excerpt=None):
+        inputs = load_pinned_review(ReviewSource.model_validate(self.reviews[0]), self.documents)
+        reader = ReviewReader(inputs)
+        (item,) = reader.list_checklist_items()
+        evidence = []
+        for doc in reader.list_documents()[:read_limit]:
+            (block,) = reader.read_document(doc["document_id"])["blocks"]
+            evidence.append({"documentId": doc["document_id"], "location": block["locator"],
+                             "excerpt": excerpt or block["text"]})
+        result = DocumentReviewResult.model_validate({
+            "reviewId": "rev_1",
+            "items": [{"checklistItemId": item["id"], "status": status, "reason": "모델의 검토 결과",
+                       "nextAction": action, "noticeEvidence": [],
+                       "documentEvidence": evidence}],
+        })
+        return _validate_result(result, inputs, reader).items[0]
+
+    def test_two_separately_identified_projects_in_one_file_can_satisfy_a_count(self):
+        doc = Document()
+        doc.add_paragraph("유사 사업 수행 실적 목록 | 청사 전산망 구축 | 시청 정보화 사업")
+        doc.save(self.documents / "proof-1.docx")
+        finding = self._validate_finding("SATISFIED")
+        self.assertEqual(finding.status, "SATISFIED")
+        self.assertEqual(finding.reason, "모델의 검토 결과")
+        self.assertIsNone(finding.nextAction)
+
+    def test_model_can_cite_evidence_across_multiple_files(self):
+        second = Document()
+        second.add_paragraph("별도 사업 실적 1건")
+        second.save(self.documents / "proof-2.docx")
+        self.reviews[0]["documents"].extend(self.reviews[1]["documents"])
+        finding = self._validate_finding("SATISFIED")
+        self.assertEqual(finding.status, "SATISFIED")
+        self.assertEqual([ref.documentId for ref in finding.documentEvidence], ["doc_1", "doc_2"])
+
+    def test_review_still_requires_exactly_one_finding_per_checklist_id(self):
+        inputs = load_pinned_review(ReviewSource.model_validate(self.reviews[0]), self.documents)
+        reader = ReviewReader(inputs)
+        reader.list_checklist_items()
+        reader.read_document("doc_1")
+        finding = self._validate_finding("NEEDS_CONFIRMATION")
+        other_id = finding.model_copy(update={"checklistItemId": "other"})
+        for items in ([], [finding, finding], [other_id]):
+            with self.subTest(items=items), self.assertRaisesRegex(ValueError, "각 항목을 한 번씩"):
+                _validate_result(DocumentReviewResult(reviewId="rev_1", items=items), inputs, reader)
+
+    def test_needs_update_cannot_skip_other_files_or_the_next_action(self):
+        self.reviews[0]["documents"].extend(self.reviews[1]["documents"])
+        with self.assertRaisesRegex(ValueError, "모든 원문"):
+            self._validate_finding("NEEDS_UPDATE", read_limit=1, action="실적 추가")
+        for status in ("MISSING", "NEEDS_UPDATE"):
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "후속 조치"):
+                self._validate_finding(status, action="  ")
+        self.assertEqual(self._validate_finding("NEEDS_CONFIRMATION", read_limit=1).status, "NEEDS_CONFIRMATION")
+
+    def test_explicit_version_or_deadline_conflict_requires_confirmation(self):
+        for criterion, text, due in (
+            ("KWCAG 2.2 준수", "KWCAG 2.1 준수", None),
+            ("접근성 지침(KWCAG) 2.2 준수", "접근성 지침(KWCAG) 2.1 기준에 따라 개발", None),
+            ("제안서 기한 준수", "제안서 제출 마감 2026.12.15 17:00", "2026-12-16T08:00:00Z"),
+        ):
+            with self.subTest(text=text):
+                self.checklist["items"][0].update({"title": "제안서", "criteria": criterion, "dueAt": due,
+                                                   "requiredDocuments": ["제안서"]})
+                doc = Document()
+                doc.add_paragraph(text)
+                doc.save(self.documents / "proof-1.docx")
+                self.assertEqual(self._validate_finding("SATISFIED").status, "NEEDS_CONFIRMATION")
+        self.checklist["items"][0]["dueAt"] = "2026-12-15T08:00:00Z"
+        self.assertEqual(self._validate_finding("SATISFIED").status, "SATISFIED")
+
+    def test_preserves_grounded_model_judgment_without_matching_free_repair_keywords(self):
+        self.checklist["items"][0].update({
+            "title": "하자보수", "criteria": "미준수 항목 무상 시정", "requiredDocuments": [],
+            "evidence": [{**NOTICE_EVIDENCE, "excerpt": "미준수 항목을 무상으로 시정한다."}],
+        })
+        for text, status, action in (
+            ("추가 대가 없이 미준수 항목을 보완합니다.", "SATISFIED", None),
+            ("무상 시정 불가", "NEEDS_UPDATE", "시정 비용 부담 조건을 수정하세요."),
+            ("조건은 추후 협의합니다.", "NEEDS_CONFIRMATION", "시정 비용을 확인하세요."),
+        ):
+            with self.subTest(status=status):
+                doc = Document()
+                doc.add_paragraph(text)
+                doc.save(self.documents / "proof-1.docx")
+                finding = self._validate_finding(status, action=action)
+                self.assertEqual((finding.status, finding.reason, finding.nextAction),
+                                 (status, "모델의 검토 결과", action))
+                self.assertEqual(finding.documentEvidence[0].excerpt, text)
+
+    def test_joint_bid_exception_needs_a_real_document_quote(self):
+        self.checklist["items"][0].update({
+            "title": "공동수급협정서", "applicability": "공동수급으로 참여하는 경우",
+            "requiredDocuments": ["공동수급협정서"], "criteria": "공동수급협정서 제출",
+        })
+        doc = Document()
+        doc.add_paragraph("당사는 다른 업체와 공동으로 참여합니다.")
+        doc.save(self.documents / "proof-1.docx")
+        with self.assertRaisesRegex(ValueError, "원문과 일치하지 않는"):
+            self._validate_finding("SATISFIED", excerpt="단독 입찰")
+
+    def test_review_needs_a_checklist_with_pinned_evidence(self):
+        item = self.checklist["items"][0]
+        foreign = {**NOTICE_EVIDENCE, "noticeVersionId": "nv_01"}
+        for items in ([], [{**item, "evidence": []}], [{**item, "evidence": [foreign]}]):
+            self.checklist["items"] = items
+            with self.subTest(items=items), self.assertRaises(ReviewInputError):
+                self._validate_finding("SATISFIED")
+        self.checklist["items"] = [{**item, "evidence": [foreign], "previousItemId": "old"}]
+        self.assertEqual(self._validate_finding("NEEDS_CONFIRMATION").noticeEvidence[0].noticeVersionId, "nv_01")
 
     @contextmanager
     def _client(self, make_agent):

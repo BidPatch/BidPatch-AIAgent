@@ -7,7 +7,7 @@ import os
 from collections.abc import KeysView
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from .prompts import SYSTEM_PROMPT, build_request_prompt
 
@@ -25,6 +25,24 @@ class DocumentBlock(BaseModel):
 
     locator: str = Field(min_length=1)
     text: str = Field(min_length=1)
+    # Internal extraction warning. Do not present it as evidence in tool text.
+    has_unreadable_content: bool = Field(default=False, exclude=True)
+    _has_inline_gap: bool = PrivateAttr(default=False)
+
+    @property
+    def has_inline_gap(self) -> bool:
+        return self._has_inline_gap
+
+    def mark_inline_gap(self) -> None:
+        self.has_unreadable_content = True
+        self._has_inline_gap = True
+
+    def tool_payload(self) -> dict:
+        """Warn about interrupted text separately from the quotable source and public API."""
+        payload = self.model_dump()
+        if self.has_inline_gap:
+            payload["partial"] = True
+        return payload
 
 
 class Document(BaseModel):
@@ -32,6 +50,10 @@ class Document(BaseModel):
     name: str = Field(min_length=1)
     source_url: str | None = None
     blocks: list[DocumentBlock] = Field(min_length=1)
+
+    @property
+    def has_unreadable_content(self) -> bool:
+        return any(block.has_unreadable_content for block in self.blocks)
 
     @model_validator(mode="after")
     def unique_locations(self) -> Self:
@@ -80,7 +102,7 @@ def read_document_page(blocks: list[DocumentBlock], start_block: int) -> tuple[l
     json_chars = 2
     start = start_block - 1
     for block in blocks[start : start + MAX_BLOCKS_PER_PAGE]:
-        block_chars = len(json.dumps(block.model_dump(), ensure_ascii=False)) + 2
+        block_chars = len(json.dumps(block.tool_payload(), ensure_ascii=False)) + 2
         if json_chars + block_chars > MAX_PAGE_BLOCKS_JSON_CHARS:
             break
         page.append(block)
@@ -160,19 +182,20 @@ class DocumentReader:
         return len(self.read_text) == sum(len(document.blocks) for document in self.documents.values())
 
     def list_documents(self) -> list[dict]:
-        """이 분석에 포함된 이전 공고, 정정 공고, 제출본의 문서 목록을 확인한다."""
+        """문서 목록을 확인한다. partial이 참인 파일은 판독이 불완전하므로 증빙 부재를 단정하지 않는다."""
         return [
             {
                 "source": source,
                 "document_id": document_id,
                 "name": document.name,
                 "block_count": len(document.blocks),
+                **({"partial": True} if document.has_unreadable_content else {}),
             }
             for (source, document_id), document in self.documents.items()
         ]
 
     def read_document(self, source: Source, document_id: str, start_block: int = 1) -> dict:
-        """지정한 문서의 본문과 근거 위치를 읽는다. start_block은 1부터 시작한다."""
+        """본문과 근거 위치를 읽는다. start_block은 1부터 시작한다. partial 구간은 연결해 인용하지 않는다."""
         document = self.documents.get((source, document_id))
         if document is None or not 1 <= start_block <= len(document.blocks):
             return {"error": "문서 목록에서 문서 ID와 읽기 시작 위치를 확인해 주세요."}
@@ -183,7 +206,7 @@ class DocumentReader:
             "document_id": document_id,
             "name": document.name,
             "source_url": document.source_url,
-            "blocks": [block.model_dump() for block in blocks],
+            "blocks": [block.tool_payload() for block in blocks],
             "next_block": next_block,
         }
 

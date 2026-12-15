@@ -3,9 +3,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent.analysis import Document, DocumentBlock, Snapshot
+from agent.analysis import Document, DocumentBlock, DocumentReader, Snapshot
 from agent.contracts import InitialChecklistResult
-from agent.initial_checklist import analyze_initial_checklist
+from agent.initial_checklist import _validate_result, analyze_initial_checklist
 from agent.notice_loader import InitialChecklistDocuments
 
 
@@ -122,6 +122,51 @@ class InitialChecklistTests(unittest.TestCase):
         for incomplete in ("stop_after_first_page", "skip_attachment"):
             with self.subTest(incomplete=incomplete), self.assertRaisesRegex(ValueError, "끝까지 읽어야"):
                 self.run_analysis(**{incomplete: True})
+
+    def _read_all(self):
+        reader = DocumentReader.for_current(self.documents.current)
+        reader.read_document("current", "notice")
+        reader.read_document("current", "notice", 31)
+        reader.read_document("current", ATTACHMENT_ID)
+        return reader
+
+    def test_every_returned_item_and_unit_must_have_evidence(self):
+        complete = self.run_analysis()
+        reader = self._read_all()
+        for field in ("checklistItems", "submissionUnits"):
+            row = getattr(complete, field)[0].model_copy(update={"evidence": []})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "원문 근거"):
+                _validate_result(complete.model_copy(update={field: [row]}), self.documents, reader)
+
+    def test_empty_list_allowed_for_no_requirements(self):
+        body = self.documents.current.documents[0].blocks
+        body[-1].text = "자료 제출 의무가 없습니다."
+        self.documents.current.documents[1].blocks[0].text = "선택 자료는 제출할 수 있습니다."
+        reader = self._read_all()
+        result = InitialChecklistResult(noticeVersionId=VERSION_ID, checklistItems=[], submissionUnits=[])
+        _validate_result(result, self.documents, reader)
+
+    def test_model_can_disregard_an_example_and_paraphrase_a_real_obligation(self):
+        complete = self.run_analysis()
+        blocks = self.documents.current.documents[0].blocks
+        blocks[-1].text = "과거 입찰의 작성 예시입니다. 증명서를 제출해야 합니다."
+        quote = "수행사는 하자보수 기간에 무상으로 시정해야 한다."
+        self.documents.current.documents[1].blocks[0].text = quote
+        reader = self._read_all()
+        ref = complete.checklistItems[0].evidence[0].model_copy(update={"excerpt": quote})
+        item = complete.checklistItems[0].model_copy(update={
+            "title": "하자보수", "criteria": "수행사가 하자보수 기간에 추가 대가 없이 보완",
+            "requiredDocuments": [], "applicability": None, "evidence": [ref],
+        })
+        result = complete.model_copy(update={"checklistItems": [item], "submissionUnits": []})
+        _validate_result(result, self.documents, reader)
+
+    def test_rejects_duplicate_submission_unit_codes(self):
+        complete = self.run_analysis()
+        reader = self._read_all()
+        duplicate = complete.model_copy(update={"submissionUnits": [complete.submissionUnits[0]] * 2})
+        with self.assertRaisesRegex(ValueError, "중복"):
+            _validate_result(duplicate, self.documents, reader)
 
     def test_rejects_fabricated_quote_at_a_read_location(self):
         with self.assertRaises(ValueError):
