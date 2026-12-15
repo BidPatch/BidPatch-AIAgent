@@ -293,10 +293,10 @@ class DatabaseInputTests(unittest.TestCase):
         configuration = {"BIDPATCH_INPUT_SOURCE": "mysql", "OPENAI_API_KEY": "test-key"}
         with (
             patch.dict(os.environ, configuration),
-            patch("agent.api.configured_mysql_source", return_value=self.source),
-            patch("agent.api.analyze_initial_checklist", side_effect=initial),
-            patch("agent.api.analyze_revision_documents", side_effect=revise),
-            patch("agent.api.analyze_document_review", side_effect=review),
+            patch("agent.analysis_service.configured_mysql_source", return_value=self.source),
+            patch("agent.analysis_service.analyze_initial_checklist", side_effect=initial),
+            patch("agent.analysis_service.analyze_revision_documents", side_effect=revise),
+            patch("agent.analysis_service.analyze_document_review", side_effect=review),
             TestClient(app) as client,
         ):
             for payload in (

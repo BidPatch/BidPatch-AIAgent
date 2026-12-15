@@ -2,6 +2,8 @@
 
 FastAPI는 Spring에서 ID 기반 분석 요청을 접수하고 결과 조회를 제공합니다. `INITIAL_CHECKLIST`는 공고 버전의 본문·첨부에서 최초 제출 요건과 근거를 정리합니다. `REVISION`은 지정된 두 공고 버전의 변경을 찾고 최신 체크리스트를 생성합니다. `DOCUMENT_REVIEW`는 검토에 고정된 체크리스트와 업로드 문서를 대조해 요건별 판정과 근거를 반환합니다.
 
+요청이 들어오면 [api.py](api.py)가 인증과 작업 접수를 담당합니다. [worker.py](worker.py)는 대기 중인 작업을 가져와 실행 시간을 관리합니다. [analysis_service.py](analysis_service.py)는 설정된 입력 경로에서 자료를 읽고 해당 분석기를 호출한 뒤, 결과의 유형과 대상 ID가 요청과 일치하는지 확인합니다. 워커가 [job_store.py](job_store.py)를 통해 최종 결과나 실패 사유를 저장하면 Spring에서 조회할 수 있습니다.
+
 ## Spring 내부 API 실행
 
 저장소 루트에서 Python 3.11 이상으로 실행합니다. 실제 모델 실행에는 `OPENAI_API_KEY`를 환경에 설정합니다. 모델 ID는 `BIDPATCH_MODEL`로 지정할 수 있으며 기본값은 `gpt-6.2-astra`입니다.

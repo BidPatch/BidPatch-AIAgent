@@ -1,0 +1,128 @@
+"""Resolve analysis inputs, run the appropriate analyzer and validate its result."""
+
+import logging
+import os
+from collections.abc import Callable
+from typing import Any
+
+from openai import APIConnectionError, InternalServerError, OpenAIError, RateLimitError
+from pydantic import TypeAdapter
+
+from .analysis import DEFAULT_MODEL
+from .contracts import (
+    RESULT_MODELS,
+    AnalysisFailure,
+    AnalysisJobRequest,
+    AnalysisJobResult,
+    DocumentReviewRequest,
+    InitialChecklistRequest,
+    RevisionRequest,
+)
+from .database_input import DatabaseInputError, configured_mysql_source
+from .initial_checklist import analyze_initial_checklist
+from .notice_loader import NoticeInputError, load_initial_checklist_documents, load_revision_documents
+from .notice_result_validation import NoticeCoverageError
+from .review import analyze_document_review
+from .review_loader import ReviewInputError, load_review_input
+from .revision import RevisionInputError, analyze_revision, analyze_revision_documents
+
+
+AnalysisRunner = Callable[[AnalysisJobRequest], AnalysisJobResult]
+request_adapter = TypeAdapter(AnalysisJobRequest)
+logger = logging.getLogger(__name__)
+
+
+class AnalysisJobError(Exception):
+    def __init__(self, code: str, detail: str, *, retryable: bool = False) -> None:
+        super().__init__(detail)
+        self.failure = AnalysisFailure(code=code, detail=detail, retryable=retryable)
+
+
+def configured_model() -> str:
+    if not os.environ.get("OPENAI_API_KEY"):
+        raise AnalysisJobError("MODEL_NOT_CONFIGURED", "분석 서비스의 OpenAI API 키를 설정해 주세요.")
+    return os.environ.get("BIDPATCH_MODEL", DEFAULT_MODEL)
+
+
+def run_local_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
+    """Resolve IDs from exactly one configured source, without falling back on errors."""
+    input_source = os.environ.get("BIDPATCH_INPUT_SOURCE", "manifest")
+    try:
+        if input_source == "mysql":
+            return _run_mysql_analysis(request)
+        if input_source == "manifest":
+            return _run_manifest_analysis(request)
+    except DatabaseInputError as exc:
+        raise AnalysisJobError(exc.code, str(exc), retryable=exc.retryable) from exc
+    except (NoticeInputError, ReviewInputError) as exc:
+        raise AnalysisJobError(exc.code, str(exc)) from exc
+    raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "BIDPATCH_INPUT_SOURCE에는 manifest 또는 mysql을 사용해 주세요.")
+
+
+def _run_mysql_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
+    source = configured_mysql_source()
+    if isinstance(request, InitialChecklistRequest):
+        return analyze_initial_checklist(source.load_initial_checklist(request), model_name=configured_model())
+    if isinstance(request, RevisionRequest):
+        return analyze_revision_documents(source.load_revision(request), model_name=configured_model())
+    return analyze_document_review(source.load_review(request), model_name=configured_model())
+
+
+def _run_manifest_analysis(request: AnalysisJobRequest) -> AnalysisJobResult:
+    document_root = os.environ.get("BIDPATCH_DOCUMENT_ROOT") or None
+    if isinstance(request, DocumentReviewRequest):
+        review_manifest_path = os.environ.get("BIDPATCH_REVIEW_MANIFEST")
+        if not review_manifest_path:
+            raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "서류 검토용 입력이 설정되지 않았습니다.")
+        inputs = load_review_input(request, manifest_path=review_manifest_path, document_root=document_root)
+        return analyze_document_review(inputs, model_name=configured_model())
+
+    manifest_path = os.environ.get("BIDPATCH_NOTICE_MANIFEST")
+    if isinstance(request, InitialChecklistRequest):
+        if not manifest_path:
+            raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "최초 체크리스트용 공고 입력이 설정되지 않았습니다.")
+        documents = load_initial_checklist_documents(
+            request, manifest_path=manifest_path, document_root=document_root,
+        )
+        return analyze_initial_checklist(documents, model_name=configured_model())
+
+    if manifest_path:
+        model_name = configured_model()
+        revision = load_revision_documents(request, manifest_path=manifest_path, document_root=document_root)
+        return analyze_revision_documents(revision, model_name=model_name)
+
+    fixture_path = os.environ.get("BIDPATCH_REVISION_FIXTURE")
+    if not fixture_path:
+        raise AnalysisJobError("INPUT_SOURCE_NOT_CONFIGURED", "이 분석 유형의 입력 연결이 준비되지 않았습니다.")
+    try:
+        return analyze_revision(request, fixture_path=fixture_path, model_name=configured_model())
+    except RevisionInputError as exc:
+        raise AnalysisJobError("INVALID_ANALYSIS_INPUT", "요청한 기준 버전의 예제 입력을 읽을 수 없습니다.") from exc
+
+
+def execute_job(
+    analysis_id: str,
+    payload: dict[str, Any],
+    *,
+    run_job: AnalysisRunner = run_local_analysis,
+) -> dict[str, Any] | AnalysisFailure:
+    """Compute one outcome. The worker alone decides whether and when to persist it."""
+    try:
+        request = request_adapter.validate_python(payload)
+        result = RESULT_MODELS[request.type].model_validate(run_job(request))
+        output = result.model_dump(mode="json")
+        for field, value in payload.items():
+            if field != "type" and output[field] != value:
+                raise ValueError(f"Analysis result does not match input field {field}.")
+        return output
+    except AnalysisJobError as exc:
+        return exc.failure
+    except NoticeCoverageError as exc:
+        return AnalysisFailure(code="ANALYSIS_FAILED", detail=f"공고 요건 재검토가 필요합니다. {exc}", retryable=False)
+    except (APIConnectionError, RateLimitError, InternalServerError):
+        return AnalysisFailure(code="MODEL_UNAVAILABLE", detail="모델 API 호출에 일시적으로 실패했습니다.", retryable=True)
+    except (OpenAIError, ValueError):
+        return AnalysisFailure(code="ANALYSIS_FAILED", detail="분석 결과를 생성하거나 검증할 수 없습니다.", retryable=False)
+    except Exception:
+        logger.exception("Unexpected failure in analysis %s", analysis_id)
+        return AnalysisFailure(code="ANALYSIS_FAILED", detail="분석 작업을 완료할 수 없습니다.", retryable=False)
