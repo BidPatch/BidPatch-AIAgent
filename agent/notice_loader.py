@@ -2,17 +2,20 @@
 
 import hashlib
 from datetime import timedelta, timezone
-from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Self
 from urllib.parse import quote
-from zipfile import BadZipFile, ZipFile, is_zipfile
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .analysis import Document, DocumentBlock, Snapshot
 from .contracts import Identifier, InitialChecklistRequest, RevisionRequest, StoredChecklist
-from .document_parser import DocumentParseError, parse_document
+from .document_parser import (
+    SUPPORTED_EXTENSIONS,
+    DocumentParseError,
+    parse_document,
+    sniff_document_format,
+)
 
 
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")]
@@ -145,18 +148,10 @@ class OriginalFiles:
 
 def inferred_file_name(file_name: str, data: bytes) -> str:
     """Use a recognized file signature for an opaque key or extensionless attachment."""
-    if Path(file_name).suffix.lower() in {".docx", ".pdf"}:
+    if Path(file_name).suffix.lower() in SUPPORTED_EXTENSIONS:
         return file_name
-    if data.startswith(b"%PDF-"):
-        return f"{file_name}.pdf"
-    if is_zipfile(BytesIO(data)):
-        try:
-            with ZipFile(BytesIO(data)) as archive:
-                if "word/document.xml" in archive.namelist():
-                    return f"{file_name}.docx"
-        except BadZipFile:
-            pass
-    return file_name
+    detected = sniff_document_format(data)
+    return f"{file_name}.{detected}" if detected else file_name
 
 
 def _load_version(
