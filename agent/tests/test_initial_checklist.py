@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from agent.analysis import Document, DocumentBlock, DocumentReader, Snapshot
 from agent.contracts import InitialChecklistResult
+from agent.evidence import InitialDraft
 from agent.initial_checklist import _validate_result, analyze_initial_checklist
 from agent.notice_loader import InitialChecklistDocuments
 
@@ -49,32 +50,31 @@ class InitialChecklistTests(unittest.TestCase):
         unit_label="가격입찰서",
     ):
         def make_agent(**options):
-            self.assertIs(options["response_format"], InitialChecklistResult)
+            self.assertIs(options["response_format"], InitialDraft)
             list_documents, read_document = options["tools"]
 
             def invoke(state):
                 self.assertIn(VERSION_ID, state["messages"][0]["content"])
-                self.assertIn(ATTACHMENT_ID, state["messages"][0]["content"])
+                self.assertNotIn("duplicateAttachmentIds", state["messages"][0]["content"])
                 documents = list_documents()
                 self.assertEqual([doc["source"] for doc in documents], ["current", "current"])
                 body, attachment = documents
+                self.assertEqual(attachment["document_id"], ATTACHMENT_ID)
                 page = read_document(body["source"], body["document_id"])
                 self.assertEqual(page["next_block"], 31)
                 if not stop_after_first_page:
                     page = read_document(body["source"], body["document_id"], page["next_block"])
                     self.assertEqual(page["blocks"][0]["text"], PRICE_REQUIREMENT)
-                if not skip_attachment:
-                    read_document(attachment["source"], attachment["document_id"])
-
-                def reference(attachment_id, location, excerpt):
-                    return {
-                        "noticeVersionId": VERSION_ID,
-                        "attachmentId": attachment_id,
-                        "location": location,
-                        "excerpt": excerpt,
-                    }
-
-                joint_ref = reference(ATTACHMENT_ID, "본문 문단 1", attachment_excerpt)
+                attachment_page = None if skip_attachment else read_document(
+                    attachment["source"], attachment["document_id"]
+                )
+                if stop_after_first_page or attachment_page is None:
+                    return {"structured_response": {
+                        "noticeVersionId": result_version_id, "checklistItems": [], "submissionUnits": [],
+                    }}
+                price_ref = {"blockId": page["blocks"][0]["blockId"], "excerpt": PRICE_REQUIREMENT}
+                joint_ref = {"blockId": attachment_page["blocks"][0]["blockId"], "excerpt": attachment_excerpt}
+                self.assertNotEqual(price_ref["blockId"], joint_ref["blockId"])
                 return {"structured_response": {
                     "noticeVersionId": result_version_id,
                     "checklistItems": [{
@@ -90,7 +90,7 @@ class InitialChecklistTests(unittest.TestCase):
                     }],
                     "submissionUnits": [
                         {"unitCode": "PRICE_BID", "label": unit_label, "applicability": None,
-                         "evidence": [reference(None, "31쪽", PRICE_REQUIREMENT)]},
+                         "evidence": [price_ref]},
                         {"unitCode": "JOINT_AGREEMENT", "label": "공동수급협정서",
                          "applicability": "공동수급으로 참여하는 경우", "evidence": [joint_ref]},
                     ],
@@ -103,6 +103,7 @@ class InitialChecklistTests(unittest.TestCase):
             patch("deepagents.create_deep_agent", side_effect=make_agent),
             patch("deepagents.register_harness_profile"),
             patch("langchain_openai.ChatOpenAI"),
+            patch("agent.evidence.request_repair", side_effect=ValueError("수정 불가")),
         ):
             return analyze_initial_checklist(self.documents)
 
@@ -115,6 +116,9 @@ class InitialChecklistTests(unittest.TestCase):
         self.assertEqual(item.requiredDocuments, ["공동수급협정서"])
         self.assertIsNone(item.previousItemId)
         self.assertEqual(item.evidence[0].attachmentId, ATTACHMENT_ID)
+        self.assertEqual(item.evidence[0].location, "본문 문단 1")
+        self.assertEqual(item.evidence[0].excerpt, JOINT_REQUIREMENT)
+        self.assertNotIn("blockId", result.model_dump_json())
         self.assertIsNone(result.submissionUnits[0].evidence[0].attachmentId)
         self.assertEqual(result.submissionUnits[0].evidence[0].location, "31쪽")
 

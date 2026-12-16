@@ -14,6 +14,7 @@ from agent.contracts import (
     StoredChecklistItem,
     SubmissionUnit,
 )
+from agent.evidence import RevisionDraft
 from agent.notice_loader import RevisionDocuments
 from agent.revision import _validate_result, analyze_revision_documents
 
@@ -515,6 +516,8 @@ class RevisionValidationTests(unittest.TestCase):
         checklist = self._prior_checklist()
         item = checklist.items[0]
         other_items = [item.model_copy(update={"id": f"old_{i}", "position": i}) for i in range(2, 12)]
+        # The last carried requirement cites a version older than either source read in this run.
+        other_items[-1].evidence = [self.before.model_copy(update={"noticeVersionId": "older_notice"})]
         documents = self.documents.model_copy(update={
             "previousChecklist": checklist.model_copy(update={"items": [item, *other_items]}),
         })
@@ -525,22 +528,40 @@ class RevisionValidationTests(unittest.TestCase):
         )
 
         def make_agent(pages, **options):
+            self.assertIs(options["response_format"], RevisionDraft)
             list_documents, read_document, read_previous_checklist = options["tools"]
 
             def invoke(_):
+                refs = {}
                 for document in list_documents():
-                    read_document(document["source"], document["document_id"])
+                    block = read_document(document["source"], document["document_id"])["blocks"][1]
+                    refs[document["source"]] = {"blockId": block["blockId"], "excerpt": block["text"]}
+                self.assertNotEqual(refs["previous"]["blockId"], refs["current"]["blockId"])
+                stored = {}
                 if pages:
                     previous = read_previous_checklist()
                     self.assertEqual(previous["noticeVersionId"], documents.fromVersionId)
                     self.assertEqual(previous["items"][0]["id"], "old_requirement")
-                    self.assertEqual(previous["items"][0]["evidence"], [self.before.model_dump(mode="json")])
+                    ref, = previous["items"][0]["evidence"]
+                    self.assertTrue(ref["blockId"])
+                    self.assertEqual(ref, {**self.before.model_dump(mode="json"), "blockId": ref["blockId"]})
                     self.assertEqual(previous["next_item"], 11)
+                    rows = list(previous["items"])
                     if pages == 2:
                         last = read_previous_checklist(previous["next_item"])
                         self.assertEqual([item["id"] for item in last["items"]], ["old_11"])
                         self.assertIsNone(last["next_item"])
-                return {"structured_response": linked if pages else self.result}
+                        rows.extend(last["items"])
+                    for row in rows:
+                        ref, = row["evidence"]
+                        stored[row["id"]] = {"blockId": ref["blockId"], "excerpt": ref["excerpt"]}
+                draft = (linked if pages else self.result).model_dump(mode="json")
+                draft["changes"][0]["beforeEvidence"] = [refs["previous"]]
+                draft["changes"][0]["afterEvidence"] = [refs["current"]]
+                draft["checklistItems"][0]["evidence"] = [refs["current"]]
+                for carried in draft["checklistItems"][1:]:
+                    carried["evidence"] = [stored.get(carried["previousItemId"], refs["previous"])]
+                return {"structured_response": draft}
 
             return SimpleNamespace(invoke=invoke)
 

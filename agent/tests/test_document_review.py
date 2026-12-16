@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from agent.api import ANALYSES_PATH, create_app
 from agent.contracts import DocumentReviewResult
+from agent.evidence import ReviewDraft
 from agent.review import ReviewReader, _validate_result
 from agent.review_loader import ReviewInputError, ReviewSource, load_pinned_review
 from test_api import AUTH, headers, wait_for_status
@@ -193,6 +194,7 @@ class DocumentReviewTests(unittest.TestCase):
             patch("deepagents.create_deep_agent", side_effect=make_agent) as create_agent,
             patch("deepagents.register_harness_profile"),
             patch("langchain_openai.ChatOpenAI"),
+            patch("agent.evidence.request_repair", side_effect=ValueError("수정 불가")),
             TestClient(app) as client,
         ):
             yield client, create_agent
@@ -209,7 +211,7 @@ class DocumentReviewTests(unittest.TestCase):
 
     def _agent(self, evidence_changes=None):
         def make_agent(**options):
-            self.assertIs(options["response_format"], DocumentReviewResult)
+            self.assertIs(options["response_format"], ReviewDraft)
             tools = {tool.__name__: tool for tool in options["tools"]}
 
             def invoke(_):
@@ -221,8 +223,7 @@ class DocumentReviewTests(unittest.TestCase):
                 count = int(document_id.split("_")[1])
                 self.assertEqual(block["text"], f"유사 사업 수행 실적 {count}건")
                 document_evidence = {
-                    "documentId": document_id,
-                    "location": block["locator"],
+                    "blockId": block["blockId"],
                     "excerpt": block["text"],
                 }
                 document_evidence.update(evidence_changes or {})
@@ -233,7 +234,6 @@ class DocumentReviewTests(unittest.TestCase):
                         "status": "SATISFIED" if count == 2 else "NEEDS_UPDATE",
                         "reason": f"지정된 파일에서 실적증명서 {count}건을 확인했습니다.",
                         "nextAction": None if count == 2 else "실적증명서 1건을 더 올려 주세요.",
-                        "noticeEvidence": [],
                         "documentEvidence": [document_evidence],
                     }],
                 }}
@@ -298,10 +298,8 @@ class DocumentReviewTests(unittest.TestCase):
                         "status": "SATISFIED",
                         "reason": "단독 입찰로 참여하므로 공동수급협정서 제출 대상이 아닙니다.",
                         "nextAction": None,
-                        "noticeEvidence": [],
                         "documentEvidence": [{
-                            "documentId": document["document_id"],
-                            "location": block["locator"],
+                            "blockId": block["blockId"],
                             "excerpt": "단독 입찰",
                         }],
                     }],
@@ -327,6 +325,7 @@ class DocumentReviewTests(unittest.TestCase):
         for attempt, evidence_changes in enumerate((
             {"excerpt": "유사 사업 수행 실적 999건"},
             {"documentId": "doc_2"},
+            {"blockId": "unknown-block"},
         ), start=1):
             with self.subTest(evidence_changes=evidence_changes), self._client(self._agent(evidence_changes)) as (client, _):
                 accepted = self._submit(client, "rev_1", attempt=attempt)
@@ -378,7 +377,6 @@ class DocumentReviewTests(unittest.TestCase):
                         "status": "MISSING",
                         "reason": "실적증명서를 확인할 수 없습니다.",
                         "nextAction": "실적증명서를 확인해 주세요.",
-                        "noticeEvidence": [],
                         "documentEvidence": [],
                     }],
                 }}

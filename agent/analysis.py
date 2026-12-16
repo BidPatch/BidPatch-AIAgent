@@ -97,15 +97,19 @@ def prepare_document_for_reading(document: Document) -> Document:
     return document.model_copy(update={"blocks": blocks})
 
 
-def read_document_page(blocks: list[DocumentBlock], start_block: int) -> tuple[list[DocumentBlock], int | None]:
+def read_document_page(
+    blocks: list[DocumentBlock], start_block: int, document_number: int,
+) -> tuple[list[dict], int | None]:
+    """Number prepared blocks, independently of tool call order or page boundaries."""
     page = []
     json_chars = 2
     start = start_block - 1
-    for block in blocks[start : start + MAX_BLOCKS_PER_PAGE]:
-        block_chars = len(json.dumps(block.tool_payload(), ensure_ascii=False)) + 2
+    for index, block in enumerate(blocks[start : start + MAX_BLOCKS_PER_PAGE], start_block):
+        payload = {"blockId": f"B{document_number}.{index}", **block.tool_payload()}
+        block_chars = len(json.dumps(payload, ensure_ascii=False)) + 2
         if json_chars + block_chars > MAX_PAGE_BLOCKS_JSON_CHARS:
             break
-        page.append(block)
+        page.append(payload)
         json_chars += block_chars
 
     if not page:
@@ -167,7 +171,9 @@ class DocumentReader:
             if snapshot is not None:
                 for document in snapshot.documents:
                     self.documents[source, document.document_id] = prepare_document_for_reading(document)
+        self._numbers = {key: number for number, key in enumerate(self.documents, 1)}
         self.read_text: dict[tuple[Source, str, str], str] = {}
+        self.read_blocks: dict[str, tuple[Source, str, str]] = {}
 
     @classmethod
     def for_current(cls, snapshot: Snapshot) -> Self:
@@ -199,14 +205,17 @@ class DocumentReader:
         document = self.documents.get((source, document_id))
         if document is None or not 1 <= start_block <= len(document.blocks):
             return {"error": "문서 목록에서 문서 ID와 읽기 시작 위치를 확인해 주세요."}
-        blocks, next_block = read_document_page(document.blocks, start_block)
-        self.read_text.update(((source, document_id, block.locator), block.text) for block in blocks)
+        blocks, next_block = read_document_page(document.blocks, start_block, self._numbers[source, document_id])
+        for block in blocks:
+            key = (source, document_id, block["locator"])
+            self.read_blocks[block["blockId"]] = key
+            self.read_text[key] = block["text"]
         return {
             "source": source,
             "document_id": document_id,
             "name": document.name,
             "source_url": document.source_url,
-            "blocks": [block.tool_payload() for block in blocks],
+            "blocks": blocks,
             "next_block": next_block,
         }
 
