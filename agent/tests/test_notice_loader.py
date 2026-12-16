@@ -253,3 +253,33 @@ class NoticeLoaderTests(unittest.TestCase):
             completed = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")
             self.assertEqual(completed["result"]["noticeVersionId"], "nv_01")
             executor.assert_called_once()
+
+    def test_initial_checklist_loads_hwpx_mismatched_hwp_and_xlsx_attachments(self):
+        from openpyxl import Workbook
+        from test_hwp_extraction import _para, _para_text, build_hwp
+        from test_hwpx_extraction import build_hwpx
+
+        hwpx_data = build_hwpx(["<hp:p><hp:run><hp:t>HWPX 공고문 본문</hp:t></hp:run></hp:p>"])
+        hwp_data = build_hwp([_para(0, _para_text("실제 OLE2 HWP5 제안요청서"))])
+        wb = Workbook()
+        wb.active.title = "내역"
+        wb.active["A1"] = "산출내역서"
+        xlsx_buf = BytesIO()
+        wb.save(xlsx_buf)
+        xlsx_data = xlsx_buf.getvalue()
+
+        self.versions[0]["body"] = self.write_file("hwpx-body", "공고문", hwpx_data)
+        self.versions[0]["attachments"] = [
+            self.write_file("hwp-att", "제안요청서.hwpx", hwp_data),
+            self.write_file("xlsx-att", "산출내역서.xlsx", xlsx_data),
+        ]
+        self.write_manifest()
+
+        documents = load_initial_checklist_documents(
+            InitialChecklistRequest(type="INITIAL_CHECKLIST", noticeVersionId="nv_01"),
+            manifest_path=self.manifest,
+            document_root=self.root,
+        )
+        texts = [doc.blocks[0].text for doc in documents.current.documents]
+        self.assertEqual(texts, ["HWPX 공고문 본문", "실제 OLE2 HWP5 제안요청서", "산출내역서"])
+        self.assertEqual(documents.current.documents[0].name, "공고문.hwpx")

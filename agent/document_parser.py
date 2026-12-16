@@ -7,11 +7,12 @@ from zipfile import BadZipFile, ZipFile, is_zipfile
 from .analysis import DocumentBlock
 from .hwp_parser import is_hwp5_container, parse_hwp
 from .hwpx_parser import parse_hwpx
+from .xlsx_parser import parse_xlsx
 
 
-SUPPORTED_EXTENSIONS = frozenset({".pdf", ".docx", ".hwpx", ".hwp"})
+SUPPORTED_EXTENSIONS = frozenset({".pdf", ".docx", ".hwpx", ".hwp", ".xlsx"})
 _HANGUL_EXTENSIONS = frozenset({".hwp", ".hwpx"})
-_SUPPORTED_FORMAT_MESSAGE = "PDF, DOCX, HWP, HWPX 파일을 읽을 수 있습니다."
+_SUPPORTED_FORMAT_MESSAGE = "PDF, DOCX, HWP, HWPX, XLSX 파일을 읽을 수 있습니다."
 _PDF_PAINT_OPERATORS = frozenset({
     b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"sh",
     b"Do", b"INLINE IMAGE", b"Tj", b"TJ", b"'", b'"',
@@ -49,6 +50,8 @@ def sniff_document_format(data: bytes) -> str | None:
                 names = set(archive.namelist())
                 if "word/document.xml" in names:
                     return "docx"
+                if "xl/workbook.xml" in names:
+                    return "xlsx"
                 if _is_hwpx_archive(archive):
                     return "hwpx"
         except BadZipFile:
@@ -77,7 +80,7 @@ def _resolve_format(data: bytes, file_name: str) -> str:
 def parse_document(
     data: bytes, file_name: str, *, require_pdf_text_on_content_pages: bool = False
 ) -> list[DocumentBlock]:
-    """Extract PDF, DOCX, HWP or HWPX blocks, including tables, headers and footers."""
+    """Extract PDF, DOCX, HWP, HWPX or XLSX blocks with stable source locations."""
     fmt = _resolve_format(data, file_name)
 
     try:
@@ -87,6 +90,8 @@ def parse_document(
             blocks = _parse_docx(BytesIO(data))
         elif fmt == "hwpx":
             blocks = parse_hwpx(data)
+        elif fmt == "xlsx":
+            blocks = parse_xlsx(data)
         else:
             blocks = parse_hwp(data)
     except DocumentParseError:
