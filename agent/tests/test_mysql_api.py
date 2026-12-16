@@ -31,9 +31,9 @@ class MySqlAnalysisApiTests(unittest.TestCase):
             "BIDPATCH_MODEL": "mysql-api-test-model",
         }))
         self.source = Mock(spec=["load_initial_checklist", "load_revision", "load_review"])
-        self.enterContext(patch("agent.api.configured_mysql_source", return_value=self.source))
+        self.enterContext(patch("agent.analysis_service.configured_mysql_source", return_value=self.source))
         self.analyzers = self.enterContext(patch.multiple(
-            "agent.api",
+            "agent.analysis_service",
             analyze_initial_checklist=DEFAULT,
             analyze_revision_documents=DEFAULT,
             analyze_document_review=DEFAULT,

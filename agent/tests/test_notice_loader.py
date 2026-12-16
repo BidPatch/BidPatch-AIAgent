@@ -210,7 +210,7 @@ class NoticeLoaderTests(unittest.TestCase):
         app = create_app(job_db=self.root.parent / "jobs.sqlite3", service_token=AUTH["Authorization"].split()[1])
         with (
             patch.dict(os.environ, configuration),
-            patch("agent.api.analyze_revision_documents", side_effect=analyze),
+            patch("agent.analysis_service.analyze_revision_documents", side_effect=analyze),
             TestClient(app) as client,
         ):
             accepted = client.post(ANALYSES_PATH, json=self.request.model_dump(), headers=headers("analysis:revision:nv_02:1"))
@@ -244,7 +244,7 @@ class NoticeLoaderTests(unittest.TestCase):
         app = create_app(job_db=self.root.parent / "jobs.sqlite3", service_token=AUTH["Authorization"].split()[1])
         with (
             patch.dict(os.environ, configuration),
-            patch("agent.api.analyze_initial_checklist", side_effect=analyze) as executor,
+            patch("agent.analysis_service.analyze_initial_checklist", side_effect=analyze) as executor,
             TestClient(app) as client,
         ):
             request = {"type": "INITIAL_CHECKLIST", "noticeVersionId": "nv_01"}
