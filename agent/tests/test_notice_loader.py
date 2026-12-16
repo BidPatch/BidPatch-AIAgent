@@ -157,7 +157,7 @@ class NoticeLoaderTests(unittest.TestCase):
             self.load()
         self.assertEqual(error.exception.code, "DOCUMENT_NOT_FOUND")
 
-        self.versions[1]["attachments"][0] = {**self.attachment, "file_name": "첨부.hwp"}
+        self.versions[1]["attachments"][0] = {**self.attachment, "file_name": "첨부.ppt"}
         with self.assertRaises(NoticeInputError) as error:
             self.load()
         self.assertEqual(error.exception.code, "UNSUPPORTED_DOCUMENT_FORMAT")

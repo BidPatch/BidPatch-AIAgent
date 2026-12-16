@@ -344,7 +344,7 @@ class DocumentReviewTests(unittest.TestCase):
             create_agent.assert_not_called()
 
     def test_unreadable_document_fails_the_whole_review_and_names_the_file(self):
-        file_name = "첨부실적증명서.hwp"
+        file_name = "첨부실적증명서.ppt"
         (self.documents / file_name).write_bytes(b"unsupported document")
         self.reviews[0]["documents"].append({
             "id": "doc_unsupported",

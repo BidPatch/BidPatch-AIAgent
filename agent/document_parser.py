@@ -5,11 +5,13 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile, is_zipfile
 
 from .analysis import DocumentBlock
+from .hwp_parser import is_hwp5_container, parse_hwp
 from .hwpx_parser import parse_hwpx
 
 
-SUPPORTED_EXTENSIONS = frozenset({".pdf", ".docx", ".hwpx"})
-_SUPPORTED_FORMAT_MESSAGE = "PDF, DOCX, HWPX 파일을 읽을 수 있습니다."
+SUPPORTED_EXTENSIONS = frozenset({".pdf", ".docx", ".hwpx", ".hwp"})
+_HANGUL_EXTENSIONS = frozenset({".hwp", ".hwpx"})
+_SUPPORTED_FORMAT_MESSAGE = "PDF, DOCX, HWP, HWPX 파일을 읽을 수 있습니다."
 _PDF_PAINT_OPERATORS = frozenset({
     b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"sh",
     b"Do", b"INLINE IMAGE", b"Tj", b"TJ", b"'", b'"',
@@ -51,6 +53,8 @@ def sniff_document_format(data: bytes) -> str | None:
                     return "hwpx"
         except BadZipFile:
             return None
+    if is_hwp5_container(data):
+        return "hwp"
     return None
 
 
@@ -63,6 +67,8 @@ def _resolve_format(data: bytes, file_name: str) -> str:
         if sniffed is None:
             raise DocumentParseError("UNSUPPORTED_DOCUMENT_FORMAT", _SUPPORTED_FORMAT_MESSAGE)
         return sniffed
+    if suffix in _HANGUL_EXTENSIONS and sniffed in {"hwp", "hwpx"}:
+        return sniffed
     if sniffed == suffix.lstrip("."):
         return sniffed
     return suffix.lstrip(".")
@@ -71,7 +77,7 @@ def _resolve_format(data: bytes, file_name: str) -> str:
 def parse_document(
     data: bytes, file_name: str, *, require_pdf_text_on_content_pages: bool = False
 ) -> list[DocumentBlock]:
-    """Extract PDF pages, DOCX or HWPX paragraphs and tables, including headers and footers."""
+    """Extract PDF, DOCX, HWP or HWPX blocks, including tables, headers and footers."""
     fmt = _resolve_format(data, file_name)
 
     try:
@@ -79,8 +85,10 @@ def parse_document(
             blocks = _parse_pdf(BytesIO(data), require_pdf_text_on_content_pages)
         elif fmt == "docx":
             blocks = _parse_docx(BytesIO(data))
-        else:
+        elif fmt == "hwpx":
             blocks = parse_hwpx(data)
+        else:
+            blocks = parse_hwp(data)
     except DocumentParseError:
         raise
     except ImportError as exc:
