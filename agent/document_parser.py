@@ -2,10 +2,17 @@
 
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile, is_zipfile
 
 from .analysis import DocumentBlock
+from .hwp_parser import is_hwp5_container, parse_hwp
+from .hwpx_parser import parse_hwpx
+from .xlsx_parser import parse_xlsx
 
 
+SUPPORTED_EXTENSIONS = frozenset({".pdf", ".docx", ".hwpx", ".hwp", ".xlsx"})
+_HANGUL_EXTENSIONS = frozenset({".hwp", ".hwpx"})
+_SUPPORTED_FORMAT_MESSAGE = "PDF, DOCX, HWP, HWPX, XLSX 파일을 읽을 수 있습니다."
 _PDF_PAINT_OPERATORS = frozenset({
     b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"sh",
     b"Do", b"INLINE IMAGE", b"Tj", b"TJ", b"'", b'"',
@@ -20,17 +27,73 @@ class DocumentParseError(ValueError):
         self.code = code
 
 
+def _is_hwpx_archive(archive: ZipFile) -> bool:
+    names = set(archive.namelist())
+    if "mimetype" in names:
+        try:
+            if archive.read("mimetype").strip() == b"application/hwp+zip":
+                return True
+        except KeyError:
+            pass
+    return "Contents/content.hpf" in names or any(
+        name.startswith("Contents/section") and name.endswith(".xml") for name in names
+    )
+
+
+def sniff_document_format(data: bytes) -> str | None:
+    """Identify a supported document format from its container signature."""
+    if data.startswith(b"%PDF-"):
+        return "pdf"
+    if is_zipfile(BytesIO(data)):
+        try:
+            with ZipFile(BytesIO(data)) as archive:
+                names = set(archive.namelist())
+                if "word/document.xml" in names:
+                    return "docx"
+                if "xl/workbook.xml" in names:
+                    return "xlsx"
+                if _is_hwpx_archive(archive):
+                    return "hwpx"
+        except BadZipFile:
+            return None
+    if is_hwp5_container(data):
+        return "hwp"
+    return None
+
+
+def _resolve_format(data: bytes, file_name: str) -> str:
+    suffix = Path(file_name).suffix.lower()
+    if suffix and suffix not in SUPPORTED_EXTENSIONS:
+        raise DocumentParseError("UNSUPPORTED_DOCUMENT_FORMAT", _SUPPORTED_FORMAT_MESSAGE)
+    sniffed = sniff_document_format(data)
+    if not suffix:
+        if sniffed is None:
+            raise DocumentParseError("UNSUPPORTED_DOCUMENT_FORMAT", _SUPPORTED_FORMAT_MESSAGE)
+        return sniffed
+    if suffix in _HANGUL_EXTENSIONS and sniffed in {"hwp", "hwpx"}:
+        return sniffed
+    if sniffed == suffix.lstrip("."):
+        return sniffed
+    return suffix.lstrip(".")
+
+
 def parse_document(
     data: bytes, file_name: str, *, require_pdf_text_on_content_pages: bool = False
 ) -> list[DocumentBlock]:
-    """Extract PDF pages or DOCX paragraphs and tables, including headers and footers."""
-    suffix = Path(file_name).suffix.lower()
-    if suffix not in {".pdf", ".docx"}:
-        raise DocumentParseError("UNSUPPORTED_DOCUMENT_FORMAT", "PDF와 DOCX 파일을 읽을 수 있습니다.")
+    """Extract PDF, DOCX, HWP, HWPX or XLSX blocks with stable source locations."""
+    fmt = _resolve_format(data, file_name)
 
     try:
-        content = BytesIO(data)
-        blocks = _parse_pdf(content, require_pdf_text_on_content_pages) if suffix == ".pdf" else _parse_docx(content)
+        if fmt == "pdf":
+            blocks = _parse_pdf(BytesIO(data), require_pdf_text_on_content_pages)
+        elif fmt == "docx":
+            blocks = _parse_docx(BytesIO(data))
+        elif fmt == "hwpx":
+            blocks = parse_hwpx(data)
+        elif fmt == "xlsx":
+            blocks = parse_xlsx(data)
+        else:
+            blocks = parse_hwp(data)
     except DocumentParseError:
         raise
     except ImportError as exc:
