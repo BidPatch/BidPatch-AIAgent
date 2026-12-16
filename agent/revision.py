@@ -9,6 +9,7 @@ from pathlib import Path
 from .analysis import DEFAULT_MODEL, MAX_PAGE_BLOCKS_JSON_CHARS, AnalysisRequest, DocumentReader, Source
 from .citations import quotes_overlap
 from .contracts import ChecklistItem, NoticeEvidence, RevisionChange, RevisionRequest, RevisionResult, StoredChecklistItem
+from .evidence import ReadBlock, RevisionDraft, notice_blocks, resolve_evidence
 from .notice_loader import RevisionDocuments
 from .notice_result_validation import (
     EvidenceText,
@@ -19,7 +20,7 @@ from .notice_result_validation import (
     validate_checklist_structure,
     validate_notice_evidence,
 )
-from .prompts import DEADLINE_GUIDANCE
+from .prompts import BLOCK_GUIDANCE, DEADLINE_GUIDANCE
 from .revision_deadlines import validate_notice_deadline_changes
 
 
@@ -37,13 +38,14 @@ REVISION_PROMPT = """당신은 공공 IT 입찰을 돕는 BidPatch 에이전트�
 2. changes에는 입찰 담당자가 알아야 할 실제 변경을 기록하세요. 요구 내용의 변경은 REQUIREMENT와 UPDATED, 공고명·기관명 등의 일반 정보 변경은 GENERAL을 사용하세요. 변경 전후의 근거를 각각 기록하세요. 한쪽 근거가 해당하지 않으면 빈 목록을 사용하세요. 재제출은 원문에 명시된 경우만 안내하고, 부분 정정에 다시 나오지 않은 조건은 철회로 판단하지 마세요.
 3. checklistItems에는 최신 버전에 적용되는 전체 제출 요건을 작성하세요. 적용 조건, 필요 서류, 검토 기준, 확인된 제출 기한과 제출 방법, 근거를 넣고 position은 1부터 부여하세요. 날짜와 시각을 확정할 수 있을 때 dueAt에 시간대를 포함하세요. newItemPositions는 대응하는 최신 체크리스트의 position을 참조하세요.
 4. submissionUnits에는 원문에서 확인된 제출 단위와 적용 조건, 근거를 넣으세요. 예를 들어 가격입찰서는 PRICE_BID, 공동수급협정서는 JOINT_AGREEMENT입니다. 사용자 제출 상태는 판단 범위에서 제외하세요.
-5. 새로 인용하는 근거는 직접 읽은 위치와 발췌문을 사용하세요. 요청에 포함된 문서 매핑에서 noticeVersionId와 attachmentId를 가져오세요. 공고 본문의 attachmentId는 null입니다. 수량·금액·시각·버전은 숫자를 자르지 말고 온전히 인용하세요. 같은 위치에서 반복되는 표현은 앞뒤 문맥을 함께 인용해 어느 구절인지 특정하세요.
-6. 본문·첨부의 제출 마감 변경은 DEADLINE, UPDATED로 두고 변경 전후의 날짜·시각을 각각 인용하세요. '공고 기본정보 · bid_deadline_at'은 공식 입찰 마감일시(한국시간)이고 attachmentId는 null입니다. 제안서·협정서 마감과 구분하세요. 해당 요건이 있다면 newItemPositions에 지정하고 최신 근거와 시간대가 있는 최신 dueAt을 넣으세요. 입찰 마감 정보만으로 제출 요건을 만들지 마세요.
+5. checklistItems의 각 요건과 submissionUnits의 각 제출 단위에 각각 evidence를 1개 이상 남기세요. 같은 위치에서 반복되는 표현은 앞뒤 문맥을 함께 인용해 어느 구절인지 특정하세요. beforeEvidence에는 직전 공고나 연결된 이전 요건의 근거를, afterEvidence에는 최신 공고 근거를 사용하세요.
+6. 본문·첨부의 제출 마감 변경은 DEADLINE, UPDATED로 두고 변경 전후의 날짜·시각을 각각 인용하세요. '공고 기본정보 · bid_deadline_at'은 공식 입찰 마감일시(한국시간)입니다. 제안서·협정서 마감과 구분하세요. 해당 요건이 있다면 newItemPositions에 지정하고 최신 근거와 시간대가 있는 최신 dueAt을 넣으세요. 입찰 마감 정보만으로 제출 요건을 만들지 마세요.
 7. 본문과 첨부에서 추가·변경된 필수 조건마다 최신 원문 근거와 해당 근거가 있는 최신 요건의 position을 연결하세요. 근거에는 수량, 기준 버전, 비용 부담 등 필수 조건이 포함된 문장이나 표 행을 인용하세요. ADDED에는 최신 근거, UPDATED에는 전후 근거, REMOVED에는 철회를 명시한 최신 근거가 필요합니다. REQUIREMENT의 ADDED·UPDATED에는 최신 체크리스트 항목을 반드시 연결하세요. 분류에 관계없이 각 변경 내역과 연결한 항목 양쪽에 같은 최신 원문 구절을 인용하세요.
 8. 답변 전에 변경된 조항마다 주체, 비용 부담, 부정·예외 조건, 규격의 이전 값과 새 값을 대조하세요. 앞뒤 문단과 표의 조건을 확인하고 조건부 면제와 전체 철회를 구분하세요. 변경 요약과 최신 검토 기준이 원문과 일치하는지, 빠뜨린 의무가 없는지 확인하세요.
 """
 
 PREVIOUS_CHECKLIST_PROMPT = """read_previous_checklist로 이전에 저장된 요건을 끝까지 읽고 모든 이전 항목의 처리 결과를 명시하세요.
+- 저장된 근거를 재사용할 때는 그 요건의 blockId와 excerpt만 그대로 복사하세요. 다른 요건의 저장 근거를 가져오거나 최신 공고의 근거로 사용하지 마세요.
 - 유지하거나 일대일로 수정한 항목은 새 체크리스트의 previousItemId로 연결하세요. 부분 정정으로 바뀌지 않은 항목은 제목, 적용 조건, 서류, 기준, 기한, 제출 방법과 저장된 원문 근거를 그대로 복사하세요. 내용이 달라진 항목은 이전 항목 ID와 최신 position을 연결한 UPDATED에 전후 근거를 함께 남기세요. 직전 부분 정정에 이전 조건이 다시 나오지 않았다면 해당 이전 체크리스트 항목에 저장된 원문 근거를 beforeEvidence에 그대로 복사하세요. 같은 이전 ID를 여러 새 항목에 지정하지 마세요.
 - 여러 항목으로 나누거나 합쳤다면 하나의 UPDATED 변경에 previousItemIds와 newItemPositions를 모두 연결하고 이전·최신 원문 근거를 함께 인용하세요.
 - 이전 항목이 철회된 경우 REMOVED 변경에 previousItemIds를 명시하고 newItemPositions는 비워 두세요. afterEvidence에는 해당 요건의 이름과 철회·폐지·제출 의무 삭제 등이 명시된 최신 원문 구절을 인용하세요. 조건부 면제처럼 일부에 적용되는 변경은 철회가 아닌 수정입니다.
@@ -153,6 +155,21 @@ def _fresh_checklist_references(
     return references
 
 
+def _validate_input(
+    result: RevisionDraft | RevisionResult, documents: RevisionDocuments, reader: DocumentReader,
+    read_previous_item_ids: set[str] | None,
+) -> None:
+    if (result.fromVersionId, result.toVersionId) != (documents.fromVersionId, documents.toVersionId):
+        raise ValueError("분석 결과의 공고 버전이 요청과 일치하지 않습니다.")
+
+    if not reader.all_blocks_read or {"current", "previous"} != {source for source, _, _ in reader.read_locations}:
+        raise ValueError("이전 공고와 정정 공고의 모든 원문과 첨부를 끝까지 읽어야 합니다.")
+    checklist = documents.previousChecklist
+    if checklist is not None and checklist.status == "READY":
+        if {item.id for item in checklist.items} - (read_previous_item_ids or set()):
+            raise ValueError("저장된 이전 체크리스트가 있으면 모든 항목을 끝까지 읽어야 합니다.")
+
+
 def _validate_result(
     result: RevisionResult,
     documents: RevisionDocuments,
@@ -160,12 +177,8 @@ def _validate_result(
     *,
     read_previous_item_ids: set[str] | None = None,
 ) -> None:
-    if (result.fromVersionId, result.toVersionId) != (documents.fromVersionId, documents.toVersionId):
-        raise ValueError("분석 결과의 공고 버전이 요청과 일치하지 않습니다.")
-
+    _validate_input(result, documents, reader, read_previous_item_ids)
     versions: dict[Source, str] = {"previous": documents.fromVersionId, "current": documents.toVersionId}
-    if not reader.all_blocks_read or set(versions) != {source for source, _, _ in reader.read_locations}:
-        raise ValueError("이전 공고와 정정 공고의 모든 원문과 첨부를 끝까지 읽어야 합니다.")
     excerpts = read_notice_evidence(reader, versions, documents.attachments)
 
     previous_checklist = documents.previousChecklist
@@ -173,8 +186,6 @@ def _validate_result(
     has_previous = previous_checklist is not None and previous_checklist.status == "READY"
     if has_previous:
         previous_items = {item.id: item for item in previous_checklist.items}
-        if previous_items.keys() - (read_previous_item_ids or set()):
-            raise ValueError("저장된 이전 체크리스트가 있으면 모든 항목을 끝까지 읽어야 합니다.")
     validate_checklist_structure(result.checklistItems, result.submissionUnits, previous_item_ids=set(previous_items))
     items_by_position = {item.position: item for item in result.checklistItems}
 
@@ -247,19 +258,21 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
         f"openai:{model_name}",
         HarnessProfile(
             general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-            excluded_tools=frozenset({"ls", "glob", "grep", "read_file", "write_file", "edit_file", "execute"}),
+            excluded_tools=frozenset({"ls", "glob", "grep", "read_file", "write_file", "edit_file", "delete", "execute"}),
         ),
     )
     reader = DocumentReader(AnalysisRequest(previous=documents.previous, current=documents.current))
     tools = [reader.list_documents, reader.read_document]
     prompt = (
         REVISION_PROMPT
+        + BLOCK_GUIDANCE
         + DEADLINE_GUIDANCE
         + f"\n허용된 category는 {', '.join(sorted(REVISION_CATEGORIES))}입니다. "
         + f"허용된 kind는 {', '.join(sorted(REVISION_KINDS))}입니다.\n"
     )
     checklist = documents.previousChecklist
     read_previous_item_ids: set[str] = set()
+    stored: dict[str, ReadBlock] = {}
     if checklist is not None and checklist.status == "READY":
         def read_previous_checklist(start_item: int = 1) -> dict:
             """직전 공고의 체크리스트 항목을 읽는다. start_item은 1부터 시작한다."""
@@ -269,14 +282,18 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
             start = start_item - 1
             page = []
             json_chars = 2
-            for item in checklist.items[start : start + PREVIOUS_ITEMS_PER_PAGE]:
+            for index, item in enumerate(checklist.items[start : start + PREVIOUS_ITEMS_PER_PAGE], start_item):
                 row = item.model_dump(mode="json", exclude={"previousItemId"})
+                for offset, ref in enumerate(row["evidence"], 1):
+                    ref["blockId"] = f"P{index}.{offset}"
                 row_chars = len(json.dumps(row, ensure_ascii=False)) + 2
                 if json_chars + row_chars > MAX_PAGE_BLOCKS_JSON_CHARS:
                     if not page:
                         return {"error": "이전 체크리스트 항목을 도구 응답에 담을 수 없습니다."}
                     break
                 page.append(row)
+                for ref, original in zip(row["evidence"], item.evidence, strict=True):
+                    stored[ref["blockId"]] = ReadBlock("stored", original, owner=item.id)
                 read_previous_item_ids.add(item.id)
                 json_chars += row_chars
             stop = start + len(page)
@@ -295,29 +312,17 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
         model=ChatOpenAI(model=model_name, use_responses_api=True, store=False),
         tools=tools,
         system_prompt=prompt,
-        response_format=RevisionResult,
+        response_format=RevisionDraft,
     )
-    versions = {"previous": documents.fromVersionId, "current": documents.toVersionId}
-    identity = [
-        {
-            "source": source,
-            "document_id": document_id,
-            "noticeVersionId": versions[source],
-            "attachmentId": documents.attachments[document_id],
-            "duplicateAttachmentIds": documents.duplicate_attachment_ids.get(document_id, []),
-        }
-        for source, document_id in reader.documents
-    ]
-    instructions = (
-        f"이전 버전 ID {documents.fromVersionId}\n"
-        f"최신 버전 ID {documents.toVersionId}\n"
-        "같은 원본을 가리키는 duplicateAttachmentIds는 참고용입니다. 인용할 때는 대표 attachmentId를 사용하세요.\n"
-        f"근거 문서 식별자 {json.dumps(identity, ensure_ascii=False)}"
-    )
+    instructions = f"이전 버전 ID {documents.fromVersionId}\n최신 버전 ID {documents.toVersionId}"
     state = agent.invoke({"messages": [{"role": "user", "content": instructions}]})
     structured = state.get("structured_response")
     if structured is None:
         raise ValueError("에이전트의 정정공고 응답을 받을 수 없습니다.")
-    result = RevisionResult.model_validate(structured)
+    draft = RevisionDraft.model_validate(structured)
+    _validate_input(draft, documents, reader, read_previous_item_ids)
+    versions: dict[Source, str] = {"previous": documents.fromVersionId, "current": documents.toVersionId}
+    blocks = notice_blocks(reader, versions, documents.attachments) | stored
+    result = RevisionResult.model_validate(resolve_evidence(draft, blocks, model_name))
     _validate_result(result, documents, reader, read_previous_item_ids=read_previous_item_ids)
     return result

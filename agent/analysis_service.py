@@ -19,6 +19,7 @@ from .contracts import (
     RevisionRequest,
 )
 from .database_input import DatabaseInputError, configured_mysql_source
+from .evidence import analysis_id as evidence_analysis_id
 from .initial_checklist import analyze_initial_checklist
 from .notice_loader import NoticeInputError, load_initial_checklist_documents, load_revision_documents
 from .notice_result_validation import NoticeCoverageError
@@ -107,6 +108,17 @@ def execute_job(
     run_job: AnalysisRunner = run_local_analysis,
 ) -> dict[str, Any] | AnalysisFailure:
     """Compute one outcome. The worker alone decides whether and when to persist it."""
+    def log_failure(category: str, exc: Exception, *, level: int = logging.WARNING) -> None:
+        # Invalid payloads and SDK/validation errors can contain source text or credentials.
+        kind = payload.get("type") if isinstance(payload, dict) else None
+        if not isinstance(kind, str) or kind not in RESULT_MODELS:
+            kind = "UNKNOWN"
+        logger.log(
+            level, "analysis_failed analysis_id=%s type=%s category=%s exception=%s",
+            analysis_id, kind, category, type(exc).__name__,
+        )
+
+    token = evidence_analysis_id.set(analysis_id)
     try:
         request = request_adapter.validate_python(payload)
         result = RESULT_MODELS[request.type].model_validate(run_job(request))
@@ -116,13 +128,19 @@ def execute_job(
                 raise ValueError(f"Analysis result does not match input field {field}.")
         return output
     except AnalysisJobError as exc:
+        log_failure("job_input", exc)
         return exc.failure
     except NoticeCoverageError as exc:
+        log_failure("notice_coverage", exc)
         return AnalysisFailure(code="ANALYSIS_FAILED", detail=f"공고 요건 재검토가 필요합니다. {exc}", retryable=False)
-    except (APIConnectionError, RateLimitError, InternalServerError):
+    except (APIConnectionError, RateLimitError, InternalServerError) as exc:
+        log_failure("model_unavailable", exc)
         return AnalysisFailure(code="MODEL_UNAVAILABLE", detail="모델 API 호출에 일시적으로 실패했습니다.", retryable=True)
-    except (OpenAIError, ValueError):
+    except (OpenAIError, ValueError) as exc:
+        log_failure("model_error" if isinstance(exc, OpenAIError) else "validation", exc)
         return AnalysisFailure(code="ANALYSIS_FAILED", detail="분석 결과를 생성하거나 검증할 수 없습니다.", retryable=False)
-    except Exception:
-        logger.exception("Unexpected failure in analysis %s", analysis_id)
+    except Exception as exc:
+        log_failure("unexpected", exc, level=logging.ERROR)
         return AnalysisFailure(code="ANALYSIS_FAILED", detail="분석 작업을 완료할 수 없습니다.", retryable=False)
+    finally:
+        evidence_analysis_id.reset(token)

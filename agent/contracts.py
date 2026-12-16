@@ -63,13 +63,16 @@ class DocumentEvidence(WireModel):
     excerpt: str
 
 
-class ChecklistItem(WireModel):
+class ChecklistFields(WireModel):
     title: str
     applicability: str | None
     requiredDocuments: list[str]
     criteria: str | None
     dueAt: datetime | None
     submissionMethod: str | None
+
+
+class ChecklistItem(ChecklistFields):
     evidence: list[NoticeEvidence]
     position: Position
     previousItemId: Identifier | None
@@ -86,28 +89,37 @@ class StoredChecklist(WireModel):
     items: list[StoredChecklistItem]
 
 
-class SubmissionUnit(WireModel):
+class SubmissionFields(WireModel):
     unitCode: Identifier
     label: str
     applicability: str | None
+
+
+class SubmissionUnit(SubmissionFields):
     evidence: list[NoticeEvidence]
 
 
-class RevisionChange(WireModel):
+class ChangeFields(WireModel):
     category: Identifier
     kind: Identifier
     summary: str
+
+
+class RevisionChange(ChangeFields):
     beforeEvidence: list[NoticeEvidence]
     afterEvidence: list[NoticeEvidence]
     previousItemIds: list[Identifier]
     newItemPositions: list[Position]
 
 
-class DocumentReviewItem(WireModel):
+class ReviewFields(WireModel):
     checklistItemId: Identifier
     status: ReviewItemStatus
     reason: str
     nextAction: str | None
+
+
+class DocumentReviewItem(ReviewFields):
     noticeEvidence: list[NoticeEvidence]
     documentEvidence: list[DocumentEvidence]
 

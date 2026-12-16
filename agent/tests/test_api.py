@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from agent.api import ANALYSES_PATH, AnalysisJobError, create_app
 from agent.contracts import DocumentReviewResult, InitialChecklistResult, RevisionResult
+from agent.evidence import RevisionDraft
 from agent.job_store import JobStore
 
 
@@ -311,19 +312,17 @@ class AnalysisApiTests(unittest.TestCase):
         fixture = Path(__file__).parents[1] / "examples" / "notice-change.json"
 
         def make_agent(**options):
-            self.assertIs(options["response_format"], RevisionResult)
+            self.assertIs(options["response_format"], RevisionDraft)
             list_documents, read_document = options["tools"]
 
             def invoke(_):
                 documents = list_documents()
                 self.assertEqual([doc["source"] for doc in documents], ["previous", "current"])
                 evidence = []
-                for document, version in zip(documents, ("nv_01", "nv_02"), strict=True):
+                for document in documents:
                     blocks = read_document(document["source"], document["document_id"])["blocks"]
                     evidence.append([{
-                        "noticeVersionId": version,
-                        "attachmentId": None,
-                        "location": block["locator"],
+                        "blockId": block["blockId"],
                         "excerpt": block["text"],
                     } for block in blocks])
                 (before_deadline, before), (after_deadline, after) = evidence
@@ -388,6 +387,13 @@ class AnalysisApiTests(unittest.TestCase):
             accepted = client.post(ANALYSES_PATH, json=REVISION, headers=headers("analysis:revision:nv_02:1"))
             self.assertEqual(accepted.status_code, 202)
             response = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")["result"]
+            before, = response["changes"][0]["beforeEvidence"]
+            after, = response["changes"][0]["afterEvidence"]
+            self.assertEqual(before["noticeVersionId"], "nv_01")
+            self.assertEqual(after["noticeVersionId"], "nv_02")
+            self.assertEqual(before["location"], after["location"])
+            self.assertIsNone(after["attachmentId"])
+            self.assertNotIn("blockId", json.dumps(response))
             self.assertEqual(response["changes"][0]["newItemPositions"], [1])
             self.assertIn("KWCAG 2.2", response["checklistItems"][0]["evidence"][0]["excerpt"])
             self.assertEqual(response["changes"][1]["newItemPositions"], [2])
@@ -413,10 +419,7 @@ class AnalysisApiTests(unittest.TestCase):
                     page = read_document(doc["source"], doc["document_id"])
                     reads.append(doc["source"])
                     block = page["blocks"][1]
-                    refs[doc["source"]] = {
-                        "noticeVersionId": "nv_01" if doc["source"] == "previous" else "nv_02",
-                        "attachmentId": None, "location": block["locator"], "excerpt": block["text"],
-                    }
+                    refs[doc["source"]] = {"blockId": block["blockId"], "excerpt": block["text"]}
                 result = sample_revision().model_dump()
                 result["changes"] = [{
                     "category": "REQUIREMENT", "kind": "UPDATED", "summary": "접근성 기준 변경",
