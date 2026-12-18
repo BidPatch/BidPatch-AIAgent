@@ -173,7 +173,8 @@ class DocumentReviewTests(unittest.TestCase):
     def test_review_needs_a_checklist_with_pinned_evidence(self):
         item = self.checklist["items"][0]
         foreign = {**NOTICE_EVIDENCE, "noticeVersionId": "nv_01"}
-        for items in ([], [{**item, "evidence": []}], [{**item, "evidence": [foreign]}]):
+        for items in ([], [{**item, "evidence": []}], [{**item, "evidence": [foreign]}],
+                      [{**item, "evidence": [NOTICE_EVIDENCE, foreign]}]):
             self.checklist["items"] = items
             with self.subTest(items=items), self.assertRaises(ReviewInputError):
                 self._validate_finding("SATISFIED")

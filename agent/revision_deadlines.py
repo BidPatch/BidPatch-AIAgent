@@ -81,6 +81,10 @@ def _matches_kind(item: ChecklistItem, kind: str, current: dict[str, list[Deadli
                for subject in subjects & {"proposal", "price"})
 
 
+def _is_official_deadline(ref: NoticeEvidence) -> bool:
+    return ref.attachmentId is None and ref.location == BID_DEADLINE_LOCATION
+
+
 def _validate_item_deadlines(items: list[ChecklistItem], current: dict[str, list[Deadline]]) -> None:
     """Check even an unchanged subject's deadline when other dates move."""
     for item in items:
@@ -89,7 +93,7 @@ def _validate_item_deadlines(items: list[ChecklistItem], current: dict[str, list
         subjects = filing_subjects(item.title, item.requiredDocuments)
         if not subjects:
             continue
-        if all(ref.attachmentId is None and ref.location == BID_DEADLINE_LOCATION for ref in item.evidence):
+        if all(map(_is_official_deadline, item.evidence)):
             raise ValueError("공식 입찰 마감 정보만으로 개별 서류의 제출 기한을 지정할 수 없습니다.")
         # A mixed citation cannot supersede a separately stated deadline. Do not
         # assign official or other subjects' times to unresolved or relative dates.
@@ -149,3 +153,26 @@ def validate_notice_deadline_changes(result: RevisionResult, documents: Revision
                 raise ValueError(f"이전 요건 '{item.previousItemId}'을 이어받은 항목에 새 제출 마감({expected})이 연결되지 않았습니다.")
 
     _validate_item_deadlines(result.checklistItems, current)
+
+    # The bid timestamp alone cannot change a document-specific deadline.
+    # An unchanged filing date can still be grounded in the earlier notice.
+    if "official" not in current:
+        return
+    prior_by_id = {old.id: old for old in previous_items}
+    for item in result.checklistItems:
+        if item.dueAt is None or not filing_subjects(item.title, item.requiredDocuments):
+            continue
+        latest = [ref for ref in item.evidence if ref.noticeVersionId == documents.toVersionId]
+        if not latest or not all(map(_is_official_deadline, latest)):
+            continue
+        prior = prior_by_id.get(item.previousItemId) if item.previousItemId is not None else None
+        if prior and prior.dueAt == item.dueAt and any(
+            not _is_official_deadline(ref) and ref in prior.evidence for ref in item.evidence
+        ):
+            continue
+        if not any(
+            kind != "official" and _matches_kind(item, kind, previous)
+            and rows[0].time == item.dueAt and _cites_date(item.evidence, rows, documents.fromVersionId)
+            for kind, rows in previous.items()
+        ):
+            raise ValueError("공식 입찰 마감 정보만으로 개별 서류의 제출 기한을 변경할 수 없습니다.")

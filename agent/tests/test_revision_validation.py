@@ -144,6 +144,14 @@ class RevisionValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "요약"):
             _validate_result(self.result.model_copy(update={"changes": [change]}), self.documents, self.reader)
 
+    def test_revision_title_limit_matches_spring_utf16_length(self):
+        self.item.title = " \u3000" + "가" * 498 + "📄\u2002 "
+        _validate_result(self.result, self.documents, self.reader)
+        for suffix in ("가", "\u00a0", "\u0085", "\u2007", "\u202f"):
+            self.item.title = "가" * 498 + "📄" + suffix
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "제목.*500"):
+                _validate_result(self.result, self.documents, self.reader)
+
     def _unchanged_technical_clause(self):
         # Isolate unrelated validations from the fixture's new accessibility requirement.
         self.documents.current.documents[0].blocks[1].text = self.before.excerpt
@@ -337,8 +345,77 @@ class RevisionValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "최신 원문 근거"):
             _validate_result(result, self.documents, self.reader, read_previous_item_ids={old.id})
         new.evidence = [self.after]
+        with self.assertRaisesRegex(ValueError, "2번.*추가 또는 수정"):
+            _validate_result(result, self.documents, self.reader, read_previous_item_ids={old.id})
         added.newItemPositions = [new.position]
         _validate_result(result, self.documents, self.reader, read_previous_item_ids={old.id})
+
+    def test_empty_ready_checklist_still_requires_a_change_for_a_new_item(self):
+        prior = self._prior_checklist()
+        prior.items = []
+        self.documents.previousChecklist = prior
+        result = self.result.model_copy(update={"changes": []})
+        with self.assertRaisesRegex(ValueError, "1번.*추가 또는 수정"):
+            _validate_result(result, self.documents, self.reader)
+        prior.status = "QUEUED"
+        _validate_result(result, self.documents, self.reader)
+
+    def test_old_quote_cannot_mask_a_stale_version_or_bypass_source_checks(self):
+        self.documents.previous.documents[0].blocks[1].text = "KWCAG 2.1 적용"
+        reader = self._read_both(self.documents)
+        self.before.excerpt = "KWCAG 2.1 적용"
+        self.item.criteria = "KWCAG 2.1 적용"
+        self.item.evidence = [self.before, self.after]
+        with self.assertRaisesRegex(ValueError, "규격 버전"):
+            _validate_result(self.result, self.documents, reader)
+        self.item.criteria = "KWCAG 2.2 적용"
+        self.item.evidence[0] = self.before.model_copy(update={"excerpt": "인용되지 않은 문장"})
+        with self.assertRaisesRegex(ValueError, "원문과 일치하지 않는 근거"):
+            _validate_result(self.result, self.documents, reader)
+
+    def test_linked_updated_item_must_match_the_current_version_even_when_it_cites_both(self):
+        self.before.excerpt = "KWCAG 2.1 적용"
+        self.documents.previous.documents[0].blocks[1].text = self.before.excerpt
+        self.documents.previousChecklist = self._prior_checklist()
+        reader = self._read_both(self.documents)
+        linked = self._result_linked_to("old_requirement")
+        item, = linked.checklistItems
+        item.evidence = [self.before, self.after]
+        item.criteria = "KWCAG 2.1 적용"
+        with self.assertRaisesRegex(ValueError, "규격 버전"):
+            _validate_result(linked, self.documents, reader, read_previous_item_ids={"old_requirement"})
+        item.criteria = "KWCAG 2.2 적용"
+        validated = _validate_result(linked, self.documents, reader, read_previous_item_ids={"old_requirement"})
+        self.assertEqual(validated.checklistItems[0].evidence, [self.before, self.after])
+
+    def test_partial_revision_keeps_the_old_sentence_supporting_unchanged_terms(self):
+        self.before.excerpt = "KWCAG 2.2를 준수하고 하자보수는 1년 무상으로 한다."
+        self.after.excerpt = "하자보수 기간만 2년으로 연장한다."
+        self.documents.previous.documents[0].blocks[1].text = self.before.excerpt
+        self.documents.current.documents[0].blocks[1].text = self.after.excerpt
+        self.change.summary = "하자보수 기간을 1년에서 2년으로 연장"
+        self.item.criteria = "KWCAG 2.2 준수 및 2년 무상 하자보수"
+        self.item.evidence = [self.before, self.after]
+        expected = self.result.model_dump()
+        validated = _validate_result(self.result, self.documents, self._read_both(self.documents))
+        self.assertEqual(validated.model_dump(), expected)
+
+    def test_history_is_not_automatically_copied_into_current_items(self):
+        validated = _validate_result(self.result, self.documents, self.reader)
+        self.assertEqual(validated.checklistItems[0].evidence, [self.after])
+        self.assertEqual(validated.changes[0].beforeEvidence, [self.before])
+
+    def test_mixed_evidence_remains_intact_across_multiple_changes(self):
+        retained = self.before.model_copy(update={"excerpt": "점검 비용은 수행사가 부담합니다."})
+        self.documents.previous.documents[0].blocks[1].text += " " + retained.excerpt
+        self.item.evidence = [self.before, retained, self.after]
+        self.result.checklistItems.append(self.item.model_copy(update={"position": 2}))
+        self.result.changes.append(self.change.model_copy(update={
+            "newItemPositions": [2], "beforeEvidence": [retained],
+        }))
+        validated = _validate_result(self.result, self.documents, self._read_both(self.documents))
+        for item in validated.checklistItems:
+            self.assertEqual(item.evidence, [self.before, retained, self.after])
 
     def test_previous_item_links_must_match_the_previous_checklist_and_be_unique(self):
         documents = self.documents.model_copy(update={"previousChecklist": self._prior_checklist()})
@@ -393,9 +470,13 @@ class RevisionValidationTests(unittest.TestCase):
     def test_one_previous_item_can_be_replaced_by_explicitly_linked_successors(self):
         documents = self.documents.model_copy(update={"previousChecklist": self._prior_checklist()})
         split = self.change.model_copy(update={"previousItemIds": ["old_requirement"], "newItemPositions": [1, 2]})
-        second_item = self.item.model_copy(update={"position": 2, "title": "접근성 점검 결과 기록"})
+        second_item = self.item.model_copy(update={
+            "position": 2, "title": "접근성 점검 결과 기록", "evidence": [self.after, self.before],
+        })
         result = self.result.model_copy(update={"changes": [split], "checklistItems": [self.item, second_item]})
-        _validate_result(result, documents, self.reader, read_previous_item_ids={"old_requirement"})
+        validated = _validate_result(result, documents, self.reader, read_previous_item_ids={"old_requirement"})
+        self.assertEqual(validated.checklistItems[1].evidence, [self.after, self.before])
+        self.assertEqual(validated.changes[0].beforeEvidence, [self.before])
         no_latest_proof = split.model_copy(update={"afterEvidence": []})
         with self.assertRaisesRegex(ValueError, "처리 결과가 누락"):
             _validate_result(result.model_copy(update={"changes": [no_latest_proof]}), documents, self.reader,

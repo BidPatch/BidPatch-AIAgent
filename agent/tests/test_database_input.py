@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from docx import Document
@@ -23,7 +24,9 @@ from agent.contracts import (
 )
 from agent.database_input import DatabaseInputError, MySQLInputSource
 from agent.notice_loader import NoticeInputError, read_original
+from agent.review import analyze_document_review
 from agent.review_loader import ReviewInputError
+from agent.revision import analyze_revision_documents
 from test_api import AUTH, headers, wait_for_status
 from test_notice_loader import pdf_bytes
 
@@ -234,6 +237,114 @@ class DatabaseInputTests(unittest.TestCase):
         self.assertEqual(result.checklist.noticeVersionId, "101")
         self.assertEqual([doc.document_id for doc in result.documents], ["301"])
         self.assertEqual(result.documents[0].blocks[0].text, "검토 예약 시 고정한 원본")
+        self.assertFalse(any("ai_notice_versions_v1" in sql for sql, _ in self.queries))
+
+    def test_partial_revision_without_ready_checklist_can_feed_a_pinned_review(self):
+        original = "KWCAG 2.2를 준수하고 하자보수는 1년 무상으로 한다."
+        update = "하자보수 기간만 2년으로 연장한다."
+        criteria = "KWCAG 2.2 준수 및 2년 무상 하자보수"
+        self._write_docx("originals/notice-v1", original)
+        digest = self._write_docx("originals/attachment-202", update)
+        self.db.execute("UPDATE ai_notice_attachments_v1 SET content_sha256=? WHERE attachment_id=202", (digest,))
+        self._write_docx("uploads/newer", "KWCAG 2.2를 준수하고 1년간 무상 하자보수를 제공합니다.")
+        self.db.execute("UPDATE ai_checklists_v1 SET status = 'QUEUED' WHERE checklist_id = 11")
+        pair = self.source.load_revision(RevisionRequest(type="REVISION", fromVersionId="101", toVersionId="102"))
+
+        def make_agent(**options):
+            list_documents, read_document = options["tools"]
+
+            def invoke(_):
+                quotes = {}
+                for doc in list_documents():
+                    block = read_document(doc["source"], doc["document_id"])["blocks"][0]
+                    quotes[doc["document_id"]] = {"blockId": block["blockId"], "excerpt": block["text"]}
+                before, after = quotes["101/body"], quotes["102/202"]
+                fields = dict(applicability=None, requiredDocuments=[], dueAt=None,
+                              submissionMethod=None, previousItemId=None)
+                return {"structured_response": {
+                    "fromVersionId": "101", "toVersionId": "102", "submissionUnits": [],
+                    "changes": [dict(category="REQUIREMENT", kind="UPDATED", summary="하자보수 기간 연장",
+                                     beforeEvidence=[before], afterEvidence=[after],
+                                     previousItemIds=[], newItemPositions=[1])],
+                    "checklistItems": [
+                        dict(fields, position=1, title="접근성 및 하자보수", criteria=criteria, evidence=[before, after]),
+                        dict(fields, position=2, title="접근성 기준", criteria="KWCAG 2.2 준수", evidence=[before]),
+                    ],
+                }}
+            return SimpleNamespace(invoke=invoke)
+
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
+            patch("deepagents.create_deep_agent", side_effect=make_agent),
+            patch("deepagents.register_harness_profile"),
+            patch("langchain_openai.ChatOpenAI"),
+            patch("agent.evidence.request_repair", side_effect=AssertionError("unexpected repair")),
+        ):
+            result = analyze_revision_documents(pair)
+        change, = result.changes
+        self.assertEqual(result.checklistItems[0].evidence, change.beforeEvidence + change.afterEvidence)
+        self.assertEqual(result.checklistItems[1].evidence, change.beforeEvidence)
+
+        self.db.execute("DELETE FROM ai_checklist_items_v1 WHERE checklist_id = 12")
+        for item in result.checklistItems:
+            evidence = json.dumps([ref.model_dump() for ref in item.evidence])
+            self.db.execute("INSERT INTO ai_checklist_items_v1 VALUES (12, ?, ?, NULL, '[]', ?, NULL, NULL, ?, ?, NULL)",
+                            (502 + item.position, item.title, item.criteria, evidence, item.position))
+        review = self.source.load_review(DocumentReviewRequest(type="DOCUMENT_REVIEW", reviewId="801"))
+        self.assertEqual([item.evidence for item in review.checklist.items],
+                         [item.evidence for item in result.checklistItems])
+
+        def review_agent(**options):
+            list_items, list_documents, read_document = options["tools"]
+
+            def invoke(request):
+                self.assertIn("noticeVersionId 102", request["messages"][0]["content"])
+                warranty, accessibility = list_items()
+                self.assertEqual(warranty["criteria"], criteria)
+                self.assertEqual([r["excerpt"] for r in warranty["evidence"]], [original, update])
+                doc, = list_documents()
+                block, = read_document(doc["document_id"])["blocks"]
+                quote = {"blockId": block["blockId"], "excerpt": block["text"]}
+                return {"structured_response": {"reviewId": "801", "items": [
+                    dict(checklistItemId=warranty["id"], status="NEEDS_UPDATE", reason="1년으로 기재됨",
+                         nextAction="무상 하자보수 기간을 2년으로 수정", documentEvidence=[quote]),
+                    dict(checklistItemId=accessibility["id"], status="SATISFIED", reason="기준 충족",
+                         nextAction=None, documentEvidence=[quote]),
+                ]}}
+
+            return SimpleNamespace(invoke=invoke)
+
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
+            patch("deepagents.create_deep_agent", side_effect=review_agent),
+            patch("deepagents.register_harness_profile"),
+            patch("langchain_openai.ChatOpenAI"),
+            patch("agent.evidence.request_repair", side_effect=AssertionError("unexpected repair")),
+        ):
+            findings = analyze_document_review(review).items
+        self.assertEqual(findings[0].status, "NEEDS_UPDATE")
+        self.assertEqual(findings[0].noticeEvidence, change.beforeEvidence + change.afterEvidence)
+        self.assertEqual(findings[1].noticeEvidence, change.beforeEvidence)
+
+    def test_unlinked_history_requires_the_exact_predecessor_and_its_attachment(self):
+        request = DocumentReviewRequest(type="DOCUMENT_REVIEW", reviewId="801")
+        self.db.execute("INSERT INTO ai_notice_attachments_v1 VALUES (101, 201, '구 첨부', 'old', NULL, NULL)")
+        self.db.execute("INSERT INTO ai_notice_versions_v1 VALUES (103, '다른 공고', 1, NULL, 'other', NULL, NULL)")
+
+        def load(version, attachment):
+            refs = [{"noticeVersionId": v, "attachmentId": a, "location": "2쪽", "excerpt": "원문"}
+                    for v, a in [(102, 202), (version, attachment)]]
+            self.db.execute("UPDATE ai_checklist_items_v1 SET previous_item_id=NULL, evidence=? WHERE checklist_id=12",
+                            (json.dumps(refs),))
+            return self.source.load_review(request)
+
+        self.assertEqual(load(101, 201).checklist.items[0].evidence[1].attachmentId, "201")
+        for version, attachment in [(101, 202), (103, None), (100, 201)]:
+            with self.subTest(version=version, attachment=attachment), self.assertRaises(ReviewInputError):
+                load(version, attachment)
+        self.db.execute("UPDATE ai_notice_versions_v1 SET version_number=3 WHERE notice_version_id=102")
+        with self.assertRaises(ReviewInputError):
+            load(101, None)
 
     def test_review_fails_instead_of_dropping_an_out_of_scope_pin(self):
         self.db.execute("INSERT INTO ai_review_documents_v1 VALUES (800, 303, NULL, NULL)")
