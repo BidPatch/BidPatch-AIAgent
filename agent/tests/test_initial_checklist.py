@@ -186,3 +186,8 @@ class InitialChecklistTests(unittest.TestCase):
         for blank_field in ("item_title", "required_document", "unit_label"):
             with self.subTest(field=blank_field), self.assertRaisesRegex(ValueError, "이름"):
                 self.run_analysis(**{blank_field: "  \t"})
+
+    def test_rejects_title_over_spring_limit(self):
+        for title in ("가" * 501, "\u00a0" + "가" * 500):
+            with self.subTest(prefix=title[0]), self.assertRaisesRegex(ValueError, "제목.*500"):
+                self.run_analysis(item_title=title)

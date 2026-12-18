@@ -68,7 +68,12 @@ def load_review_input(
     return load_pinned_review(review, root)
 
 
-def load_pinned_review(review: ReviewSource, document_root: Path) -> ReviewInput:
+def load_pinned_review(
+    review: ReviewSource,
+    document_root: Path,
+    *,
+    verified_previous_sources: frozenset[tuple[str, str | None]] = frozenset(),
+) -> ReviewInput:
     checklist = review.checklist
     if checklist.status != "READY":
         raise ReviewInputError("REVIEW_CHECKLIST_NOT_READY", "기준 체크리스트가 아직 준비되지 않았습니다.")
@@ -77,7 +82,10 @@ def load_pinned_review(review: ReviewSource, document_root: Path) -> ReviewInput
     for item in checklist.items:
         if not item.title.strip() or not item.evidence or any(
             not ref.location.strip() or not ref.excerpt.strip()
-            or (item.previousItemId is None and ref.noticeVersionId != checklist.noticeVersionId)
+            or (
+                item.previousItemId is None and ref.noticeVersionId != checklist.noticeVersionId
+                and (ref.noticeVersionId, ref.attachmentId) not in verified_previous_sources
+            )
             for ref in item.evidence
         ):
             raise ReviewInputError("INVALID_REVIEW_INPUT", "기준 항목의 제목과 공고 원문 근거를 확인해 주세요.")

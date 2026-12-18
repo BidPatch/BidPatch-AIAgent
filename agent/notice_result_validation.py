@@ -11,6 +11,13 @@ from .contracts import ChecklistItem, NoticeEvidence, SubmissionUnit
 REVISION_CATEGORIES = frozenset({"DOCUMENT", "REQUIREMENT", "ELIGIBILITY", "DEADLINE", "RESUBMISSION", "GENERAL"})
 REVISION_KINDS = frozenset({"ADDED", "UPDATED", "REMOVED"})
 SUBMISSION_UNIT_CODES = frozenset({"PRICE_BID", "JOINT_AGREEMENT", "PROPOSAL"})
+MAX_TITLE_UTF16_UNITS = 500
+# Java String.strip uses Character.isWhitespace. Python additionally strips
+# U+0085 and the non-breaking spaces U+00A0, U+2007 and U+202F.
+_JAVA_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2008\u2009\u200a\u2028\u2029\u205f\u3000"
+)
 
 EvidenceText = dict[tuple[str, str | None, str], str]
 _VERSION = re.compile(r"(?<![A-Za-z])([A-Za-z]{2,})\)?[ \t]*(\d+\.\d+(?:\.\d+)*)")
@@ -36,6 +43,7 @@ def validate_checklist_structure(
     units: list[SubmissionUnit],
     *,
     previous_item_ids: set[str] | None = None,
+    current_version_id: str | None = None,
 ) -> None:
     if [item.position for item in items] != list(range(1, len(items) + 1)):
         raise ValueError("체크리스트 position은 1부터 차례대로 지정해야 합니다.")
@@ -46,6 +54,9 @@ def validate_checklist_structure(
 
     if any(not item.title.strip() for item in items) or any(not unit.label.strip() for unit in units):
         raise ValueError("제출 요건과 제출 단위의 이름을 비워 둘 수 없습니다.")
+    # Spring measures the stripped title with Java String.length().
+    if any(len(item.title.strip(_JAVA_WHITESPACE).encode("utf-16-le")) // 2 > MAX_TITLE_UTF16_UNITS for item in items):
+        raise NoticeCoverageError(f"체크리스트 항목 제목은 UTF-16 기준 {MAX_TITLE_UTF16_UNITS}자 이내로 작성해 주세요.")
     if any(not name.strip() for item in items for name in item.requiredDocuments):
         raise ValueError("필요한 서류를 기록할 때는 서류 이름을 지정해야 합니다.")
 
@@ -54,7 +65,12 @@ def validate_checklist_structure(
     if any(not item.evidence for item in items) or any(not unit.evidence for unit in units):
         raise ValueError("각 요건과 제출 단위에 공고 원문 근거가 필요합니다.")
     for item in items:
-        if conflicting_version(f"{item.title} {item.criteria or ''}", "\n".join(ref.excerpt for ref in item.evidence)):
+        expected = f"{item.title} {item.criteria or ''}"
+        current = [ref.excerpt for ref in item.evidence if ref.noticeVersionId == current_version_id]
+        # Historical versions must not hide a conflict with a single explicit current version.
+        if conflicting_version(expected, "\n".join(ref.excerpt for ref in item.evidence)) or (
+            0 < len(current) < len(item.evidence) and conflicting_version(expected, "\n".join(current))
+        ):
             raise NoticeCoverageError(f"체크리스트 {item.position}번의 규격 버전이 공고 근거와 다릅니다.")
 
     unit_codes = [unit.unitCode for unit in units]

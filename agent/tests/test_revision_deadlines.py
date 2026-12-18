@@ -3,7 +3,7 @@ from datetime import datetime
 
 from agent.analysis import AnalysisRequest, Document, DocumentBlock, DocumentReader, Snapshot
 from agent.contracts import ChecklistItem, NoticeEvidence, RevisionChange, RevisionResult, StoredChecklist, StoredChecklistItem
-from agent.notice_loader import RevisionDocuments
+from agent.notice_loader import BID_DEADLINE_LOCATION, RevisionDocuments
 from agent.revision import _validate_result
 
 
@@ -146,6 +146,58 @@ class RevisionDeadlineTests(unittest.TestCase):
         utc = datetime.fromisoformat("2026-05-27T08:00:00+00:00")
         item = self.item.model_copy(update={"dueAt": utc})
         _validate_result(self.result.model_copy(update={"checklistItems": [item]}), self.documents, self.reader)
+
+    def official_deadline_update(self, original):
+        official = "입찰 마감일시 2026-05-27 17:00 (한국시간)"
+        docs, _ = self.schedule_pair(original, official)
+        docs.current.documents[0].blocks[0].locator = BID_DEADLINE_LOCATION
+        reader = DocumentReader(AnalysisRequest(previous=docs.previous, current=docs.current))
+        for key in reader.documents:
+            reader.read_document(*key)
+        after = self.change.afterEvidence[0].model_copy(update={"location": BID_DEADLINE_LOCATION, "excerpt": official})
+        self.change.afterEvidence = [after]
+        return docs, reader, after
+
+    def test_old_proposal_quote_does_not_make_a_new_bid_deadline_apply_to_proposals(self):
+        original = "기술제안서 제출 마감 2026-05-22 17:00"
+        docs, reader, after = self.official_deadline_update(original)
+        before = self.change.beforeEvidence[0].model_copy(update={"excerpt": original})
+        self.change.beforeEvidence = [before]
+        self.item.evidence = [before, after]
+        with self.assertRaisesRegex(ValueError, "공식 입찰 마감"):
+            _validate_result(self.result, docs, reader)
+
+        self.item.dueAt = datetime.fromisoformat("2026-05-22T17:00:00+09:00")
+        validated = _validate_result(self.result, docs, reader)
+        self.assertEqual(validated.checklistItems[0].evidence, [before, after])
+
+    def test_proposal_deadline_can_carry_across_partial_notices_with_only_a_new_bid_time(self):
+        docs, reader, after = self.official_deadline_update("기술제안서 접수 절차는 종전과 동일합니다.")
+        earlier = self.change.beforeEvidence[0].model_copy(update={
+            "noticeVersionId": "earlier", "excerpt": "기술제안서 제출 마감 2026-05-22 17:00",
+        })
+        old = StoredChecklistItem(
+            **self.item.model_dump(exclude={"dueAt", "evidence"}), id="proposal-v1",
+            dueAt=datetime.fromisoformat("2026-05-22T17:00:00+09:00"), evidence=[earlier],
+        )
+        docs.previousChecklist = StoredChecklist(id="previous", noticeVersionId="original", status="READY", items=[old])
+        self.change.previousItemIds = [old.id]
+        self.change.beforeEvidence = [earlier]
+        self.item.previousItemId = old.id
+        self.item.evidence = [earlier, after]
+        with self.assertRaisesRegex(ValueError, "공식 입찰 마감"):
+            _validate_result(self.result, docs, reader, read_previous_item_ids={old.id})
+        self.item.dueAt = old.dueAt
+        validated = _validate_result(self.result, docs, reader, read_previous_item_ids={old.id})
+        self.assertEqual(validated.checklistItems[0].evidence, [earlier, after])
+
+    def test_mixed_deadline_quotes_still_require_the_new_proposal_deadline(self):
+        self.item.evidence = self.change.beforeEvidence + self.change.afterEvidence
+        validated = _validate_result(self.result, self.documents, self.reader)
+        self.assertEqual(validated.checklistItems[0].evidence, self.change.beforeEvidence + self.change.afterEvidence)
+        self.item.dueAt = datetime.fromisoformat("2026-05-22T17:00:00+09:00")
+        with self.assertRaisesRegex(ValueError, "제출 마감 변경"):
+            _validate_result(self.result, self.documents, self.reader)
 
     def test_correct_new_item_cannot_mask_stale_deadline_on_existing_linked_item(self):
         old = StoredChecklistItem(

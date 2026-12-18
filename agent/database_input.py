@@ -48,6 +48,14 @@ REVIEW_DOCUMENTS = """
     SELECT document_id, file_name, storage_key
     FROM ai_review_documents_v1 WHERE review_id = %s ORDER BY document_id
 """
+PREVIOUS_NOTICE_SOURCES = """
+    SELECT prev.notice_version_id, a.attachment_id
+    FROM ai_notice_versions_v1 pinned
+    JOIN ai_notice_versions_v1 prev
+      ON prev.notice_number = pinned.notice_number AND prev.version_number = pinned.version_number - 1
+    LEFT JOIN ai_notice_attachments_v1 a ON a.notice_version_id = prev.notice_version_id
+    WHERE pinned.notice_version_id = %s
+"""
 BIGINT_MAX = 9_223_372_036_854_775_807
 TRANSIENT_MYSQL_ERRORS = {1040, 1053, 1205, 1213, 2002, 2003, 2006, 2013, 2055}
 
@@ -137,6 +145,22 @@ def _stored_checklist(cursor, row: dict) -> StoredChecklist:
     )
 
 
+def _previous_notice_sources(cursor, checklist: StoredChecklist) -> frozenset[tuple[str, str | None]]:
+    """Verify sources omitted from a partial amendment against the pinned version's predecessor."""
+    if not any(
+        ref.noticeVersionId != checklist.noticeVersionId
+        for item in checklist.items if item.previousItemId is None for ref in item.evidence
+    ):
+        return frozenset()
+    rows = _rows(cursor, PREVIOUS_NOTICE_SOURCES, _database_id(checklist.noticeVersionId))
+    versions = {_wire_id(row["notice_version_id"]) for row in rows}
+    if len(versions) != 1:
+        return frozenset()
+    version, = versions
+    attachments = {None, *(_optional_id(row["attachment_id"]) for row in rows)}
+    return frozenset((version, attachment) for attachment in attachments)
+
+
 def _file(row: dict, identity_column: str) -> NoticeFile:
     return NoticeFile(
         id=_wire_id(row[identity_column]), file_name=row["file_name"], storage_key=row["storage_key"],
@@ -214,7 +238,8 @@ class MySQLInputSource:
                 id=_wire_id(review["review_id"]), checklist=_stored_checklist(cursor, checklist),
                 documents=[_file(item, "document_id") for item in _rows(cursor, REVIEW_DOCUMENTS, identity)],
             )
-        return load_pinned_review(source, self.document_root)
+            previous_sources = _previous_notice_sources(cursor, source.checklist)
+        return load_pinned_review(source, self.document_root, verified_previous_sources=previous_sources)
 
 
 def configured_mysql_source() -> MySQLInputSource:

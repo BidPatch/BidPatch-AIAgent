@@ -38,7 +38,7 @@ REVISION_PROMPT = """당신은 공공 IT 입찰을 돕는 BidPatch 에이전트�
 2. changes에는 입찰 담당자가 알아야 할 실제 변경을 기록하세요. 요구 내용의 변경은 REQUIREMENT와 UPDATED, 공고명·기관명 등의 일반 정보 변경은 GENERAL을 사용하세요. 변경 전후의 근거를 각각 기록하세요. 한쪽 근거가 해당하지 않으면 빈 목록을 사용하세요. 재제출은 원문에 명시된 경우만 안내하고, 부분 정정에 다시 나오지 않은 조건은 철회로 판단하지 마세요.
 3. checklistItems에는 최신 버전에 적용되는 전체 제출 요건을 작성하세요. 적용 조건, 필요 서류, 검토 기준, 확인된 제출 기한과 제출 방법, 근거를 넣고 position은 1부터 부여하세요. 날짜와 시각을 확정할 수 있을 때 dueAt에 시간대를 포함하세요. newItemPositions는 대응하는 최신 체크리스트의 position을 참조하세요.
 4. submissionUnits에는 원문에서 확인된 제출 단위와 적용 조건, 근거를 넣으세요. 예를 들어 가격입찰서는 PRICE_BID, 공동수급협정서는 JOINT_AGREEMENT입니다. 사용자 제출 상태는 판단 범위에서 제외하세요.
-5. checklistItems의 각 요건과 submissionUnits의 각 제출 단위에 각각 evidence를 1개 이상 남기세요. 같은 위치에서 반복되는 표현은 앞뒤 문맥을 함께 인용해 어느 구절인지 특정하세요. beforeEvidence에는 직전 공고나 연결된 이전 요건의 근거를, afterEvidence에는 최신 공고 근거를 사용하세요.
+5. checklistItems의 각 요건과 submissionUnits의 각 제출 단위에 각각 evidence를 1개 이상 남기세요. 같은 위치에서 반복되는 표현은 앞뒤 문맥을 함께 인용해 어느 구절인지 특정하세요. beforeEvidence에는 직전 공고나 연결된 이전 요건의 근거를, afterEvidence에는 최신 공고 근거를 사용하세요. 이전 문장이 계속 유효한 조건도 뒷받침하면 beforeEvidence에 있어도 해당 항목의 evidence에 최신 근거와 함께 인용하세요. 변경된 값은 최신 기준만 적용하세요.
 6. 본문·첨부의 제출 마감 변경은 DEADLINE, UPDATED로 두고 변경 전후의 날짜·시각을 각각 인용하세요. '공고 기본정보 · bid_deadline_at'은 공식 입찰 마감일시(한국시간)입니다. 제안서·협정서 마감과 구분하세요. 해당 요건이 있다면 newItemPositions에 지정하고 최신 근거와 시간대가 있는 최신 dueAt을 넣으세요. 입찰 마감 정보만으로 제출 요건을 만들지 마세요.
 7. 본문과 첨부에서 추가·변경된 필수 조건마다 최신 원문 근거와 해당 근거가 있는 최신 요건의 position을 연결하세요. 근거에는 수량, 기준 버전, 비용 부담 등 필수 조건이 포함된 문장이나 표 행을 인용하세요. ADDED에는 최신 근거, UPDATED에는 전후 근거, REMOVED에는 철회를 명시한 최신 근거가 필요합니다. REQUIREMENT의 ADDED·UPDATED에는 최신 체크리스트 항목을 반드시 연결하세요. 분류에 관계없이 각 변경 내역과 연결한 항목 양쪽에 같은 최신 원문 구절을 인용하세요.
 8. 답변 전에 변경된 조항마다 주체, 비용 부담, 부정·예외 조건, 규격의 이전 값과 새 값을 대조하세요. 앞뒤 문단과 표의 조건을 확인하고 조건부 면제와 전체 철회를 구분하세요. 변경 요약과 최신 검토 기준이 원문과 일치하는지, 빠뜨린 의무가 없는지 확인하세요.
@@ -49,8 +49,8 @@ PREVIOUS_CHECKLIST_PROMPT = """read_previous_checklist로 이전에 저장된 �
 - 유지하거나 일대일로 수정한 항목은 새 체크리스트의 previousItemId로 연결하세요. 부분 정정으로 바뀌지 않은 항목은 제목, 적용 조건, 서류, 기준, 기한, 제출 방법과 저장된 원문 근거를 그대로 복사하세요. 내용이 달라진 항목은 이전 항목 ID와 최신 position을 연결한 UPDATED에 전후 근거를 함께 남기세요. 직전 부분 정정에 이전 조건이 다시 나오지 않았다면 해당 이전 체크리스트 항목에 저장된 원문 근거를 beforeEvidence에 그대로 복사하세요. 같은 이전 ID를 여러 새 항목에 지정하지 마세요.
 - 여러 항목으로 나누거나 합쳤다면 하나의 UPDATED 변경에 previousItemIds와 newItemPositions를 모두 연결하고 이전·최신 원문 근거를 함께 인용하세요.
 - 이전 항목이 철회된 경우 REMOVED 변경에 previousItemIds를 명시하고 newItemPositions는 비워 두세요. afterEvidence에는 해당 요건의 이름과 철회·폐지·제출 의무 삭제 등이 명시된 최신 원문 구절을 인용하세요. 조건부 면제처럼 일부에 적용되는 변경은 철회가 아닌 수정입니다.
-이전에 없던 항목의 previousItemId는 null로 두고 연결할 이전 ID가 없는 변경의 previousItemIds는 빈 목록으로 두세요. 신규·변경 요건에는 최신 공고에서 직접 읽은 근거를 포함하세요."""
-NO_PREVIOUS_CHECKLIST_PROMPT = """이전 체크리스트를 사용할 수 없습니다. previousItemId는 null로 두고 previousItemIds는 빈 목록으로 두세요."""
+이전에 없던 항목의 previousItemId는 null로 두고 연결할 이전 ID가 없는 변경의 previousItemIds는 빈 목록으로 두세요. previousItemId가 null인 모든 항목의 position을 ADDED 또는 UPDATED의 newItemPositions에 넣으세요. 신규·분할·통합 항목에는 최신 원문을 인용하세요. 변경 전 근거는 해당 변경의 beforeEvidence에 남기고 계속 적용되는 조건의 근거는 항목에 보존하세요."""
+NO_PREVIOUS_CHECKLIST_PROMPT = """이전 체크리스트를 사용할 수 없습니다. previousItemId는 null로 두고 previousItemIds는 빈 목록으로 두세요. 변경된 조건에는 최신 원문을 인용하고 변경 전 근거는 해당 변경의 beforeEvidence에 남기세요. 부분 정정에 다시 나오지 않은 기존 조건은 직전 공고의 근거를 항목에 유지하세요."""
 
 
 def _load_fixture(request: RevisionRequest, fixture_path: str | Path) -> RevisionDocuments:
@@ -176,7 +176,7 @@ def _validate_result(
     reader: DocumentReader,
     *,
     read_previous_item_ids: set[str] | None = None,
-) -> None:
+) -> RevisionResult:
     _validate_input(result, documents, reader, read_previous_item_ids)
     versions: dict[Source, str] = {"previous": documents.fromVersionId, "current": documents.toVersionId}
     excerpts = read_notice_evidence(reader, versions, documents.attachments)
@@ -186,7 +186,13 @@ def _validate_result(
     has_previous = previous_checklist is not None and previous_checklist.status == "READY"
     if has_previous:
         previous_items = {item.id: item for item in previous_checklist.items}
-    validate_checklist_structure(result.checklistItems, result.submissionUnits, previous_item_ids=set(previous_items))
+    # A beforeEvidence quote may also support terms that survived a partial revision.
+    # Reviews read only the item's own citations, so validate them without filtering.
+    validate_notice_evidence(_fresh_checklist_references(result, previous_items), excerpts)
+    validate_checklist_structure(
+        result.checklistItems, result.submissionUnits,
+        previous_item_ids=set(previous_items), current_version_id=result.toVersionId,
+    )
     items_by_position = {item.position: item for item in result.checklistItems}
 
     references = []
@@ -221,7 +227,6 @@ def _validate_result(
             raise ValueError("변경 후 근거는 최신 공고 원문과 일치해야 합니다.")
         references.extend(change.afterEvidence)
 
-    references.extend(_fresh_checklist_references(result, previous_items))
     references.extend(ref for unit in result.submissionUnits for ref in unit.evidence)
     validate_notice_evidence(references, excerpts)
     _validate_previous_item_coverage(result, previous_items)
@@ -234,9 +239,18 @@ def _validate_result(
     # Without a prior checklist, an unlinked item may still be an unchanged
     # obligation from the original notice omitted from a partial correction.
     if has_previous:
+        linked = {
+            position for change in result.changes if change.kind in {"ADDED", "UPDATED"}
+            for position in change.newItemPositions
+        }
         for item in result.checklistItems:
-            if item.previousItemId is None and not any(ref.noticeVersionId == result.toVersionId for ref in item.evidence):
+            if item.previousItemId is not None:
+                continue
+            if not any(ref.noticeVersionId == result.toVersionId for ref in item.evidence):
                 raise NoticeCoverageError(f"신규 체크리스트 {item.position}번에 최신 원문 근거가 필요합니다.")
+            if item.position not in linked:
+                raise NoticeCoverageError(f"신규 체크리스트 {item.position}번에 연결된 추가 또는 수정 내역이 필요합니다.")
+    return result
 
 
 def analyze_revision(
@@ -324,5 +338,4 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
     versions: dict[Source, str] = {"previous": documents.fromVersionId, "current": documents.toVersionId}
     blocks = notice_blocks(reader, versions, documents.attachments) | stored
     result = RevisionResult.model_validate(resolve_evidence(draft, blocks, model_name))
-    _validate_result(result, documents, reader, read_previous_item_ids=read_previous_item_ids)
-    return result
+    return _validate_result(result, documents, reader, read_previous_item_ids=read_previous_item_ids)
