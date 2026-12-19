@@ -1,0 +1,256 @@
+"""CP9 replay and evidence cross-check. No implicit LLM calls or remote exports."""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+from .trace_export import bundle
+from .tracing import write_json, write_private
+
+
+REAL_TYPES = {"C01": "INITIAL_CHECKLIST", "C02": "DOCUMENT_REVIEW", "C03": "REVISION",
+              "C04": "DOCUMENT_REVIEW", "C05": "DOCUMENT_REVIEW"}
+REQUEST_IDS = {"INITIAL_CHECKLIST": ("noticeVersionId",), "REVISION": ("fromVersionId", "toVersionId"),
+               "DOCUMENT_REVIEW": ("reviewId",)}
+
+
+def read(path: Path):
+    return json.loads(path.read_bytes())
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def clean_commit():
+    repo = Path(__file__).resolve().parents[1]
+    if not (repo / ".git").exists():
+        return None
+    git = ["git", "-C", str(repo)]
+    try:
+        if subprocess.check_output(git + ["status", "--porcelain"], stderr=subprocess.DEVNULL):
+            return None
+        return subprocess.check_output(git + ["rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def verify_bundle(root: Path, types: dict, mode: str):
+    require((root / "index.md").is_file(), "Agent 색인이 없습니다.")
+    for label, kind in types.items():
+        folder = root / f"case-{label}"
+        summary = read(folder / "summary.json")
+        require((folder / "summary.md").is_file() and f"case-{label}/summary.md" in
+                (root / "index.md").read_text(encoding="utf-8"), f"{label} 근거 링크가 없습니다.")
+        require(summary["traceStatus"] == "COMPLETE" and summary["jobStatus"] == "SUCCEEDED"
+                and summary["executionMode"] == mode and summary["caseId"] == label
+                and summary["sourceMode"] == ("mysql" if mode == "real" else "manifest")
+                and summary["type"] == kind and summary["tools"]["calls"] > 0
+                and summary["models"]["calls"] > 0, f"{label} 실행이 불완전합니다.")
+
+
+def replay(root: Path):
+    from .trace_demo import EXPECTED, REQUESTS, run
+    run(root, check_conflict=True)
+    rows = read(root / "observations.json")
+    for label, expected in EXPECTED.items():
+        observed = rows[label]["observed"]
+        values = list(observed.values()) if isinstance(observed, dict) else observed
+        require(values == [expected], f"{label} 판정 불일치")
+    require(rows["C-duplicate"] == {"sameAnalysisId": True, "differentBodyStatus": 409}, "중복 검증 실패")
+    records = root / "execution-records"
+    db = root / "jobs.sqlite3"
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        require(conn.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone() == (5,), "분석 건수 불일치")
+    bundle(db, root / "cases.json", records / "agent", include_demo_evidence=True, source_commit=clean_commit())
+    verify_bundle(records / "agent", {k: v["type"] for k, v in REQUESTS.items()}, "scripted")
+    c = read(records / "agent/case-C/summary.json")
+    e = read(records / "agent/case-E/summary.json")
+    require(c["reusedRequests"] == 1 and e["decisionAdjustments"] == 1, "재사용 또는 판독 보류 근거 누락")
+    write_json(records / "index.json", {
+        "schemaVersion": 1, "runId": "offline-" + uuid.uuid4().hex, "mode": "scripted",
+        "model": "scripted", "remoteVerified": False,
+        "cases": [{"caseId": label, "expected": expected, "observed": rows[label]["observed"],
+                   "path": f"agent/case-{label}/summary.md"} for label, expected in EXPECTED.items()],
+        "S04": {**rows["C-duplicate"], "totalAnalyses": 5, "reusedRequests": c["reusedRequests"]},
+        "S05": {"caseId": "E", "adjustments": e["decisionAdjustments"], "decisions": e["decisions"]},
+    })
+    write_private(records / "index.md", """# CP9 · 1A 모의 모델 재생
+
+[공고·서류 A~E](agent/index.md) · [관측값](index.json)
+
+- S04 · [C](agent/case-C/summary.md) 재접수에서 같은 분석 ID를 받았습니다. 본문을 바꾸면 409로 거절됐습니다. 전체 분석은 5건입니다.
+- S05 · [E](agent/case-E/summary.md)에서 금액 조건이 이미지로 가려져 직접 확인으로 바뀌었습니다.
+- [기존 제안서](agent/case-C/summary.md)와 [보완본](agent/case-D/summary.md)의 무상 조건을 비교할 수 있습니다.
+
+도구·파서·후검증은 실제 코드로 실행했습니다. 응답은 고정되어 있습니다. Spring 자동 예약 및 실모델 관측은 별도입니다.
+""")
+    return records / "index.md"
+
+
+def serve(port: int, directory: Path):
+    """Only launched by the opt-in, isolated Spring integration test."""
+    env = os.environ
+    require(env.get("CP9_PAID") == "once" and env.get("OPENAI_API_KEY") and env.get("BIDPATCH_MODEL")
+            and env.get("BIDPATCH_AGENT_SERVICE_TOKEN") and env.get("BIDPATCH_MYSQL_PASSWORD")
+            and env.get("BIDPATCH_INPUT_SOURCE") == "mysql" and env.get("BIDPATCH_MYSQL_DATABASE") == "cp9"
+            and env.get("BIDPATCH_MYSQL_USER") == "cp9_reader"
+            and env.get("BIDPATCH_MYSQL_HOST") in {"localhost", "127.0.0.1"}
+            and env.get("BIDPATCH_MYSQL_PORT") and env.get("BIDPATCH_DOCUMENT_ROOT")
+            and 1024 <= port <= 65535, "격리된 유료 실행 환경이 필요합니다.")
+    require(not any(name.startswith(("LANGSMITH_", "LANGCHAIN_")) or name in {
+        "OPENAI_BASE_URL", "BIDPATCH_NOTICE_MANIFEST", "BIDPATCH_REVIEW_MANIFEST", "BIDPATCH_REVISION_FIXTURE"
+    } for name in env), "QA 경로에 외부 추적 또는 별도 입력 설정이 있습니다.")
+    import uvicorn
+    from .api import create_app
+    directory.mkdir(mode=0o700, exist_ok=False)
+    write_json(directory / "source.json", {"runId": directory.parent.name, "commit": clean_commit()})
+    app = create_app(job_db=directory / "jobs.sqlite3", trace_mode="real")
+    uvicorn.run(app, host="127.0.0.1", port=port, access_log=False, log_level="warning")
+
+
+def validate_events(root: Path):
+    summary = read(root / "summary.json")
+    run_id = summary["runId"]
+    require(re.fullmatch(r"[0-9a-f-]{36}", run_id) and root.name == run_id and (root / "index.md").is_file()
+            and (root / "COMPLETE").read_text().strip() == run_id, "통과한 Spring 실행만 연결할 수 있습니다.")
+    events = [json.loads(line) for line in (root / "decisions.jsonl").read_bytes().splitlines()]
+    require(len(events) == len({e["eventId"] for e in events}) == summary["events"] == summary["PASS"] > 0
+            and summary["mode"] in {"spring-fixture", "full-real"}, "실행 건수 또는 사건 식별자가 일치하지 않습니다.")
+    for event in events:
+        require(event["runId"] == run_id and event["mode"] == summary["mode"]
+                and event["result"] == "PASS" and event["reason"] and event["expected"]
+                and all(value is not None and event["observed"].get(key) == value
+                        for key, value in event["expected"].items()), "실행 또는 관측값 불일치")
+        expected = {"V1": ["C01"], "MANUAL": ["C02"], "AUTO": ["C03", "C04"], "REPLACEMENT": ["C05"]}
+        refs = expected.get(event["variant"], []) if event["scenarioId"] == "S01" and summary["mode"] == "full-real" else []
+        require(event["agentCases"] == refs, "Spring과 Agent의 참조 관계 불일치")
+    required = {"S01": ("V1", "MANUAL", "AUTO", "REPLACEMENT"), "S02": ("REPEAT",),
+                "S03": ("DOWNLOAD",), "F01": ("OUTAGE",)}
+    if summary["mode"] == "spring-fixture":
+        required.update(S06=("SATISFIED", "NEEDS_CONFIRMATION"), S07=(*"ABCDE", "REPLACED"),
+                        S08=("APPROVE", "REJECT", "CANCEL", "CONFLICT"))
+    require(sorted((e["scenarioId"], e["variant"]) for e in events) ==
+            sorted((key, variant) for key, values in required.items() for variant in values),
+            "필수 사건 누락 또는 중복")
+    return summary, events
+
+
+def index(root: Path):
+    summary, events = validate_events(root)
+    dest = root / "execution-records"
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError("기존 실행 색인은 덮어쓰지 않습니다.")
+    with tempfile.TemporaryDirectory(dir=root) as staging:
+        records = Path(staging) / "execution-records"
+        records.mkdir(mode=0o700)
+        build_index(root, records, summary, events)
+        records.rename(dest)
+    return dest / "index.md"
+
+
+def positive_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None and int(value) < 2**63
+
+
+def verify_review(case, items, v1):
+    # Unchanged items may carry V1 evidence into V2. The tested finding must
+    # cite the review's own version and the submitted document together.
+    version = case["noticeVersionId"]
+    status = "NEEDS_UPDATE" if case["triggerSource"] == "AUTO_REVISION" else "SATISFIED"
+    matched = False
+    for item in items:
+        documents = {ref["documentId"] for ref in item["documentEvidence"]}
+        versions = {ref["noticeVersionId"] for ref in item["noticeEvidence"]}
+        require(documents <= {case["documentId"]} and versions <= {v1, version},
+                f"{case['caseId']} 검토 근거 불일치")
+        if item["status"] == status and documents and version in versions:
+            matched = True
+    require(matched, f"{case['caseId']} 검토 판정 근거 누락")
+
+
+def verify_jobs(db: Path, cases: list):
+    """The isolated flow submits serially. Match every row, including any unselected jobs."""
+    attempts = [case.get("springAttemptId") for case in cases]
+    require(all(map(positive_id, attempts)) and all(int(a) < int(b) for a, b in zip(attempts, attempts[1:])),
+            "Spring 분석 시도 연결이 누락되거나 순서가 다릅니다.")
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        jobs = conn.execute("SELECT id,idempotency_key,analysis_type,request_json,status,result_json,failure_json "
+                            "FROM analysis_jobs ORDER BY rowid").fetchall()
+    require(len(jobs) == len(REAL_TYPES), "Agent 분석 건수 불일치")
+    initial, manual, revision, automatic, replacement = cases
+    v1, v2 = initial.get("noticeVersionId"), revision.get("toVersionId")
+    require(v1 == manual.get("noticeVersionId") == revision.get("fromVersionId") and v1 != v2
+            and v2 == automatic.get("noticeVersionId") == replacement.get("noticeVersionId"),
+            "정정 전후 공고 버전 연결 불일치")
+    reviews = (manual, automatic, replacement)
+    require([case.get("triggerSource") for case in reviews] == ["MANUAL", "AUTO_REVISION", "MANUAL"]
+            and len({case.get("reviewId") for case in reviews}) == 3
+            and all(positive_id(case.get("documentId")) for case in reviews)
+            and manual["documentId"] == automatic["documentId"] != replacement["documentId"],
+            "검토 요청 또는 교체 서류 연결 불일치")
+    for case, job in zip(cases, jobs):
+        label = case["caseId"]
+        analysis_id, key, kind, request, status, result, failure = job
+        require(analysis_id == case.get("analysisId") and case.get("executionMode") == "real"
+                and kind == case.get("type") == REAL_TYPES[label] and key == case.get("idempotencyKey")
+                and status == "SUCCEEDED" and result and failure is None, f"{label} 분석 연결 불일치")
+        ids = {field: case.get(field) for field in REQUEST_IDS[kind]}
+        result = json.loads(result)
+        require(all(map(positive_id, ids.values())) and json.loads(request) == {"type": kind, **ids}
+                and isinstance(result, dict) and all(result.get(k) == v for k, v in ids.items()),
+                f"{label} 분석 대상 불일치")
+        if kind == "DOCUMENT_REVIEW":
+            verify_review(case, result.get("items", []), v1)
+
+
+def build_index(root: Path, records: Path, summary: dict, events: list):
+    if summary["mode"] == "full-real":
+        private = root.parents[2] / "cp9-private" / root.name
+        mapping = read(private / "cases.json")
+        source = read(private / "agent/source.json")
+        require(mapping.get("runId") == source.get("runId") == root.name
+                and [c.get("caseId") for c in mapping["cases"]] == list(REAL_TYPES)
+                and [c for e in events for c in e["agentCases"]] == list(REAL_TYPES), "연결할 실행 또는 분석 불일치")
+        db = private / "agent/jobs.sqlite3"
+        verify_jobs(db, mapping["cases"])
+        bundle(db, private / "cases.json", records / "agent", source_commit=source["commit"])
+        verify_bundle(records / "agent", REAL_TYPES, "real")
+    entries = []
+    lines = ["# CP9 · " + summary["mode"], "", "[Spring 관측값](../index.md)", ""]
+    for event in events:
+        refs = [f"agent/case-{label}/summary.md" for label in event["agentCases"]]
+        title = event["scenarioId"] + "/" + event["variant"]
+        entries.append({"eventId": event["eventId"], "scenario": title, "agent": refs})
+        lines.append(f"- {title} · " + " ".join(f"[Agent]({ref})" for ref in refs))
+    write_json(records / "index.json", {"schemaVersion": 1, "runId": root.name, "mode": summary["mode"],
+               "remoteVerified": False, "events": entries})
+    write_private(records / "index.md", "\n".join(lines) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("replay").add_argument("--out", type=Path)
+    commands.add_parser("index").add_argument("--spring", type=Path, required=True)
+    server = commands.add_parser("serve")
+    server.add_argument("--port", type=int, required=True)
+    server.add_argument("--private", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "replay":
+        print(replay(args.out or Path("agent/.local") / ("cp9-" + uuid.uuid4().hex)))
+    elif args.command == "index":
+        print(index(args.spring.resolve()))
+    else:
+        serve(args.port, args.private)
+
+
+if __name__ == "__main__":
+    main()
