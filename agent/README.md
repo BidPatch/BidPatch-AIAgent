@@ -4,16 +4,20 @@ FastAPI는 Spring에서 ID 기반 분석 요청을 접수하고 결과 조회를
 
 요청이 들어오면 [api.py](api.py)가 인증과 작업 접수를 담당합니다. [worker.py](worker.py)는 대기 중인 작업을 가져와 실행 시간을 관리합니다. [analysis_service.py](analysis_service.py)는 설정된 입력 경로에서 자료를 읽고 해당 분석기를 호출한 뒤, 결과의 유형과 대상 ID가 요청과 일치하는지 확인합니다. 워커가 [job_store.py](job_store.py)를 통해 최종 결과나 실패 사유를 저장하면 Spring에서 조회할 수 있습니다.
 
+## 체크포인트 9 재현
+
+처음 실행할 때는 [저장소 루트의 1A](../README.md)를 사용합니다. 유료 호출과 별도 원본 없이 가상 자료를 생성하고 검증합니다. [실행 기록 설명](examples/cp9/README.md)에서 Spring 기록과의 연결 방식을 확인하세요.
+
 ## Spring 내부 API 실행
 
-저장소 루트에서 Python 3.11 이상으로 실행합니다. 실제 모델 실행에는 `OPENAI_API_KEY`를 환경에 설정합니다. 모델 ID는 `BIDPATCH_MODEL`로 지정할 수 있으며 기본값은 `gpt-6.2-astra`입니다.
+아래는 별도 원본을 보유한 경우에만 사용하는 유네스코 manifest 예시입니다. 저장소에 원본 6개를 재배포하지 않습니다. MySQL 운영 연동은 아래의 읽기 뷰 설정을 사용합니다. 저장소 루트에서 Python 3.11 이상으로 실행합니다. 실제 모델 실행에는 `OPENAI_API_KEY`를 환경에 설정합니다. 모델 ID는 `BIDPATCH_MODEL`로 지정할 수 있으며 기본값은 `gpt-6.2-astra`입니다.
 
 ```sh
 python3.12 -m venv agent/.venv
 agent/.venv/bin/python -m pip install -r agent/requirements.txt
 export BIDPATCH_AGENT_SERVICE_TOKEN="$(agent/.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export BIDPATCH_NOTICE_MANIFEST=agent/examples/unesco-files.json
-export BIDPATCH_DOCUMENT_ROOT=../output/bidpatch/first-replay
+export BIDPATCH_DOCUMENT_ROOT="${BIDPATCH_DOCUMENT_ROOT:?유네스코 원본 6개를 준비한 경로를 먼저 지정하세요}"
 agent/.venv/bin/python -m uvicorn agent.api:app --host 127.0.0.1 --port 8000
 ```
 

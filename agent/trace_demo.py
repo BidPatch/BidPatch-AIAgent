@@ -63,8 +63,11 @@ def _resume_first(root: Path, mode: str) -> tuple[list, dict]:
     return cases, first["result"]
 
 
-def run(root: Path, *, live: bool = False, first_only: bool = False, resume: bool = False) -> None:
+def run(root: Path, *, live: bool = False, first_only: bool = False, resume: bool = False,
+        check_conflict: bool = False) -> None:
     """Designed for a dedicated CLI process. Never use a running service's environment or DB."""
+    if check_conflict and (live or first_only or resume):
+        raise ValueError("충돌 시험은 독립된 오프라인 재생에서만 가능합니다.")
     if first_only and resume:
         raise ValueError("A 확인과 이어서 실행을 동시에 선택할 수 없습니다.")
     if live and not os.environ.get("OPENAI_API_KEY"):
@@ -120,6 +123,12 @@ def run(root: Path, *, live: bool = False, first_only: bool = False, resume: boo
                     if _submit(client, label) != analysis_id:
                         raise RuntimeError("C 중복 접수에서 분석 ID가 달라졌습니다.")
                     observations["C-duplicate"] = {"sameAnalysisId": True}
+                    if check_conflict:
+                        conflict = client.post(ANALYSES_PATH, json=REQUESTS["D"],
+                                               headers={"Idempotency-Key": "demo-C"})
+                        observations["C-duplicate"]["differentBodyStatus"] = conflict.status_code
+                        if conflict.status_code != 409:
+                            raise RuntimeError("C와 다른 요청이 같은 키로 접수되었습니다.")
             observations[label] = {"expected": EXPECTED[label], "observed": observed}
             cases.append({"caseId": label, "analysisId": analysis_id, "executionMode": mode})
             write_json(root / "observations.json", observations)
