@@ -1,4 +1,7 @@
 deepagents==0.7.49
+langsmith==0.16.11
+langchain-core==1.9.2
+httpx2==2.18.0
 langchain-openai==1.8.8
 pydantic>=2,<3
 fastapi==0.167.0

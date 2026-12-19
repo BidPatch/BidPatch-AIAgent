@@ -26,6 +26,7 @@ from .notice_result_validation import NoticeCoverageError
 from .review import analyze_document_review
 from .review_loader import ReviewInputError, load_review_input
 from .revision import RevisionInputError, analyze_revision, analyze_revision_documents
+from .tracing import current_trace, observe
 
 
 AnalysisRunner = Callable[[AnalysisJobRequest], AnalysisJobResult]
@@ -109,6 +110,7 @@ def execute_job(
 ) -> dict[str, Any] | AnalysisFailure:
     """Compute one outcome. The worker alone decides whether and when to persist it."""
     def log_failure(category: str, exc: Exception, *, level: int = logging.WARNING) -> None:
+        observe("analysis.failed", category=category)
         # Invalid payloads and SDK/validation errors can contain source text or credentials.
         kind = payload.get("type") if isinstance(payload, dict) else None
         if not isinstance(kind, str) or kind not in RESULT_MODELS:
@@ -121,11 +123,21 @@ def execute_job(
     token = evidence_analysis_id.set(analysis_id)
     try:
         request = request_adapter.validate_python(payload)
+        trace = current_trace()
+        if trace is not None:
+            source = os.environ.get("BIDPATCH_INPUT_SOURCE", "manifest")
+            if (source == "manifest" and isinstance(request, RevisionRequest)
+                    and not os.environ.get("BIDPATCH_NOTICE_MANIFEST") and os.environ.get("BIDPATCH_REVISION_FIXTURE")):
+                source = "fixture"
+            if run_job is not run_local_analysis or source not in {"mysql", "manifest", "fixture"}:
+                source = "unknown"
+            trace.emit("input.selected", sourceMode=source, executionMode=trace.mode)
         result = RESULT_MODELS[request.type].model_validate(run_job(request))
         output = result.model_dump(mode="json")
         for field, value in payload.items():
             if field != "type" and output[field] != value:
                 raise ValueError(f"Analysis result does not match input field {field}.")
+        observe("validation.finished", stage="response", passed=True)
         return output
     except AnalysisJobError as exc:
         log_failure("job_input", exc)

@@ -2,3 +2,7 @@
 .venv/
 .local/
 __pycache__/
+traces/
+trace-bundles/
+*.sqlite3*
+.*.langsmith.json

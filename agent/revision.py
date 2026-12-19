@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+from . import trace_callbacks as observe
 from .analysis import DEFAULT_MODEL, MAX_PAGE_BLOCKS_JSON_CHARS, AnalysisRequest, DocumentReader, Source
 from .citations import quotes_overlap
 from .contracts import ChecklistItem, NoticeEvidence, RevisionChange, RevisionRequest, RevisionResult, StoredChecklistItem
@@ -329,13 +330,20 @@ def analyze_revision_documents(documents: RevisionDocuments, *, model_name: str 
         response_format=RevisionDraft,
     )
     instructions = f"이전 버전 ID {documents.fromVersionId}\n최신 버전 ID {documents.toVersionId}"
-    state = agent.invoke({"messages": [{"role": "user", "content": instructions}]})
-    structured = state.get("structured_response")
-    if structured is None:
-        raise ValueError("에이전트의 정정공고 응답을 받을 수 없습니다.")
-    draft = RevisionDraft.model_validate(structured)
-    _validate_input(draft, documents, reader, read_previous_item_ids)
+    state = observe.invoke_analysis(
+        agent, instructions, model_name, reader, duplicates=documents.duplicate_attachment_ids,
+        checklist=checklist if checklist and checklist.status == "READY" else None, stored=stored,
+    )
+    with observe.validating("draft"):
+        structured = state.get("structured_response")
+        if structured is None:
+            raise ValueError("에이전트의 정정공고 응답을 받을 수 없습니다.")
+        draft = RevisionDraft.model_validate(structured)
+        _validate_input(draft, documents, reader, read_previous_item_ids)
     versions: dict[Source, str] = {"previous": documents.fromVersionId, "current": documents.toVersionId}
     blocks = notice_blocks(reader, versions, documents.attachments) | stored
-    result = RevisionResult.model_validate(resolve_evidence(draft, blocks, model_name))
-    return _validate_result(result, documents, reader, read_previous_item_ids=read_previous_item_ids)
+    with observe.validating("result"):
+        result = RevisionResult.model_validate(resolve_evidence(draft, blocks, model_name))
+        result = _validate_result(result, documents, reader, read_previous_item_ids=read_previous_item_ids)
+    observe.revision_decisions(result)
+    return result

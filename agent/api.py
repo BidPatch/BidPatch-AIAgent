@@ -32,6 +32,8 @@ def create_app(
     service_token: str | None = None,
     job_timeout_seconds: float | None = None,
     run_job: AnalysisRunner = run_local_analysis,
+    trace_mode: str = "unknown",
+    trace_enabled: bool = True,
 ) -> FastAPI:
     store = JobStore(job_db or os.environ.get("BIDPATCH_AGENT_JOB_DB") or DEFAULT_JOB_DB)
 
@@ -50,7 +52,7 @@ def create_app(
             )
             store.fail_interrupted_jobs(interrupted.model_dump(mode="json"))
             calculate = partial(execute_job, run_job=run_job)
-            with JobWorker(store, calculate, timeout) as worker:
+            with JobWorker(store, calculate, timeout, trace_mode=trace_mode, trace_enabled=trace_enabled) as worker:
                 application.state.worker = worker
                 yield
 
@@ -75,14 +77,13 @@ def create_app(
         idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
     ) -> AcceptedAnalysis | JSONResponse:
         try:
-            analysis_id, created = store.enqueue(idempotency_key, request.model_dump(mode="json"))
+            analysis_id = application.state.worker.submit(idempotency_key, request.model_dump(mode="json"))
         except IdempotencyConflict:
+            application.state.worker.traces.request("request.conflict", request.type)
             return JSONResponse(
                 status_code=409,
                 content={"code": "IDEMPOTENCY_CONFLICT", "message": "같은 키로 다른 분석 요청을 접수할 수 없습니다."},
             )
-        if created:
-            application.state.worker.wake.set()
         response.headers["Location"] = f"{ANALYSES_PATH}/{analysis_id}"
         return AcceptedAnalysis(analysisId=analysis_id, status="QUEUED")
 

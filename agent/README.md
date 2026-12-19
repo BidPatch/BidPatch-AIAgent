@@ -44,6 +44,68 @@ curl 'http://127.0.0.1:8000/internal/v1/analyses/<analysisId>' \
 
 작업별 실행 제한은 기본 900초입니다. `BIDPATCH_AGENT_JOB_TIMEOUT_SECONDS`로 조정할 수 있습니다. 시간이 지나면 `ANALYSIS_TIMEOUT`으로 종료하고 늦은 응답은 버립니다. 이미 시작된 외부 모델 요청은 계속 진행될 수 있습니다. 지연된 두 호출이 모두 남아 있으면 새 작업은 `WORKER_BUSY`로 종료합니다. 이 경우와 위의 복구 실패는 새 키로 다시 시도할 수 있습니다.
 
+## 체크포인트 8 · 실행 기록과 제출 자료
+
+비동기 분석은 작업 DB 옆의 `traces/<analysisId>/`에 시간순 기록 `events.jsonl`과 집계 `summary.json`을 만듭니다. 기존 API와 DB 스키마는 그대로 사용합니다. 새 워커가 처리한 작업부터 기록하며 과거 분석의 도구 호출을 추정하지 않습니다.
+
+1. FastAPI가 접수한 분석 ID로 워커와 분석 스레드를 연결합니다. 동일 키 재접수와 충돌은 `traces/requests.jsonl`에서 확인합니다. GET 조회는 실행 횟수에 포함하지 않습니다.
+2. Deep Agents와 인용 보정 호출을 관찰해 모델·도구의 시작과 종료, 실제 반환한 블록, 검증 결과를 기록합니다. `B1.2`는 첫 문서의 두 번째 블록이고 `P1.2`는 이전 요건 첫 항목의 두 번째 저장 근거입니다. `Q01`은 해당 체크리스트의 첫 항목입니다. 서류 검토는 모델이 반환한 배열 순서가 바뀌어도 원래 요건 ID로 연결합니다.
+3. 워커가 작업을 저장하면 기록기가 기존 DB를 읽기 전용으로 다시 엽니다. `jobStatus`는 DB 결과이며 `traceStatus`는 추적 품질입니다. 저장과 기록은 비동기이므로 상태 조회 직후에는 요약이 아직 없을 수 있습니다. 실패를 온전히 관찰하면 `FAILED`와 `COMPLETE`가 함께 나올 수 있습니다.
+4. 기록 손상, 미종료 호출, 판정·근거 불일치, 쓰기 실패가 있으면 `PARTIAL` 또는 `UNAVAILABLE`로 표시합니다. 내보내기에서 다시 검증하며 완전한 사례만 묶습니다. 기록 때문에 모델에 재요청하지 않습니다. 토큰은 응답에서 확인한 값만 합산하고 캐시·추론 세부 값은 중복해서 더하지 않습니다. 누락 시 `usageComplete=false`입니다.
+
+### 네트워크 없이 가상 서류 5건 재현
+
+저장소 루트에서 실행합니다. 기존 경로에 덮어쓰지 않으므로 새 폴더를 지정합니다. 아래 명령은 모의 모델, 실제 Deep Agents 그래프와 도구, FastAPI, 임시 작업 DB를 사용합니다. 가상 문서 생성과 실제 모델 검증 절차는 [예제 안내](examples/cp8/README.md)를 참고하세요.
+
+```sh
+qa=agent/.local/cp8
+agent/.venv/bin/python -m agent.trace_demo --out "$qa"
+agent/.venv/bin/python -m agent.trace_export bundle \
+  --db "$qa/jobs.sqlite3" --cases "$qa/cases.json" --out "$qa/bundle"
+```
+
+생성한 `bundle/index.md`에서 사례별 설명서, 시간순 기록과 요약을 엽니다. `observations.json`에 실제 관측값과 기대값이 함께 남습니다. 입력 예제를 검토한 뒤 `bundle`에 `--include-demo-evidence`와 새 출력 경로를 지정하면 A~E의 첫 항목에 한해 인용과 사유를 로컬 설명서에 포함합니다. 이 옵션은 비식별 가상 서류에만 사용합니다. 해당 문구는 LangSmith 전송 파일에 포함되지 않습니다. 실행 버전을 확인했다면 `--source-commit`으로 40자리 Git 커밋을 추가할 수 있습니다.
+
+한 작업을 확인하려면 아래 명령에 작업 DB와 202 응답의 ID를 넣습니다. 서버의 기본 DB는 `agent/.local/analyses.sqlite3`입니다.
+
+```sh
+agent/.venv/bin/python -m agent.trace_export inspect --db "$qa/jobs.sqlite3" --analysis-id "$ANALYSIS_ID"
+```
+
+다른 실행을 선별할 때는 `cases.json`의 사례명과 분석 ID를 고유하게 지정합니다. 사례명은 A~Z 또는 C01~C99입니다. `executionMode`를 지정하면 기록된 값과 대조합니다. 모의 실행은 `scripted`, 실제 모델로 실행하는 전용 QA는 `real`입니다. 일반 서버는 별도 확인이 없어 `unknown`으로 표시하고 API 키의 존재로 실행 방식을 추정하지 않습니다.
+
+```json
+{"cases":[{"caseId":"A","analysisId":"ana_00000000000000000000000000000000"}]}
+```
+
+### 선택한 기록의 LangSmith 전송
+
+분석 중 별도 LangSmith 자동 전송은 끕니다. 기존 셸에서 구형 `LANGCHAIN_TRACING` 또는 `LANGCHAIN_HANDLER`를 설정했다면 해제하세요. 기존 프로젝트 이름을 지정하거나, 대신 `LANGSMITH_AGENT_ID`와 `LANGSMITH_AGENT_ENVIRONMENT`를 함께 지정합니다. 두 대상을 동시에 지정할 수 없습니다. 필요한 경우 `LANGSMITH_WORKSPACE_ID`와 `LANGSMITH_ENDPOINT`를 설정합니다. 미국·유럽 공식 호스트만 지원합니다.
+
+```sh
+export LANGSMITH_PROJECT=BidPatch-QA
+agent/.venv/bin/python -m agent.trace_export langsmith --bundle "$qa/bundle" --dry-run
+```
+
+미리보기는 API 키와 네트워크 없이 `transport.json`만 읽습니다. 전송 필드, 대상, 사례별 실행 방식과 UUID, 자료 식별값을 확인하세요. 검토한 자료와 대상이 같을 때만 `--send`가 동작합니다. 전송 전용 셸의 `LANGSMITH_API_KEY`와 대상 프로젝트에 대한 읽기·쓰기 권한이 필요합니다. **아래 명령은 외부로 전송하며 LangSmith 이용량이 발생할 수 있습니다.**
+
+```sh
+agent/.venv/bin/python -m agent.trace_export langsmith --bundle "$qa/bundle" --send
+```
+
+전송기는 원래 시각과 상하 관계를 보존해 선택한 기록을 등록합니다. 웹에서는 원래 분석 시각이 포함되도록 조회 기간을 설정하세요. 분석을 다시 실행하거나 공개 링크를 만들지 않습니다.
+
+같은 묶음과 대상으로 재시도하면 [LangSmith v2](https://docs.langchain.com/langsmith/smithdb-sdk-migration-query-runs)에서 프로젝트와 실행 ID를 지정해 최대 100개씩 조회합니다. 일치하는 기록은 건너뜁니다. 목록에 없으면 개별 조회로 404를 확인한 뒤 새 기록만 모아 전송합니다. 전송 후에는 조회로 저장 여부를 확인합니다.
+
+| 메시지 | 확인할 내용 |
+| --- | --- |
+| `PROJECT_NOT_FOUND` | 해당 워크스페이스에서 대상 프로젝트가 보이는지 확인하세요. 기본 전송 명령은 프로젝트를 생성하지 않습니다. |
+| `RUN_NOT_VISIBLE` | 전송 후 최대 7차례 조회해도 일부 기록이 보이지 않습니다. 이때 추가로 쓰지 않습니다. 잠시 후 같은 묶음으로 재시도하세요. |
+| `RATE_LIMITED` | HTTP 429로 요청이 제한됐습니다. 조회는 서버가 안내한 대기 시간이 60초 이하일 때 한 번 재시도합니다. 안내가 없으면 30초를 기다립니다. 쓰기는 자동 반복하지 않습니다. |
+| `RUN_MISMATCH` | 같은 ID의 원격 기록과 로컬 값이 다릅니다. 표시된 필드를 확인하세요. 원격 기록은 덮어쓰지 않습니다. |
+
+실제 입력 원문, 파일명, 사용자 인증 정보, 모델 메시지와 자유문장은 자동 기록에 넣지 않습니다. 작업 DB와 원본, 미리보기 확인 파일 `.<묶음명>.langsmith.json`은 로컬에 보관합니다. 제출할 때는 검토한 자료만 별도 복사하세요. 공고를 감지한 Spring 작업과 실제 알림 전송은 Agent 실행 기록의 범위에 포함되지 않습니다.
+
 ## MySQL 읽기 뷰와 공용 원본
 
 Spring의 MySQL 스키마에 `ai_*_v1` 읽기 뷰 6개를 적용한 뒤, 해당 뷰에 `SELECT` 권한이 있는 Agent 계정으로 연결합니다. 환경 변수는 Agent 프로세스에 설정합니다.

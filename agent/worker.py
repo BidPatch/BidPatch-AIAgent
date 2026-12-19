@@ -6,11 +6,12 @@ import sqlite3
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 
 from .contracts import AnalysisFailure
 from .job_store import JobStore
+from .tracing import TraceJournal, bind_trace
 
 
 logger = logging.getLogger(__name__)
@@ -41,10 +42,13 @@ def _retryable(code: str, detail: str) -> AnalysisFailure:
 class JobWorker:
     """Own claims, deadlines and final writes under JobStore.worker_lock()."""
 
-    def __init__(self, store: JobStore, calculate: Callable[[str, dict], Outcome], timeout: float):
+    def __init__(self, store: JobStore, calculate: Callable[[str, dict], Outcome], timeout: float,
+                 *, trace_mode: str = "unknown", trace_enabled: bool = True):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("분석 제한 시간은 0보다 큰 초 단위 숫자여야 합니다.")
         self.store = store
+        self.traces = TraceJournal(store.path, mode=trace_mode, enabled=trace_enabled)
+        self._admission = Lock()
         self.calculate = calculate
         self.timeout = timeout
         self.active: Active | None = None
@@ -58,6 +62,7 @@ class JobWorker:
         self.capacity = BoundedSemaphore(2)
 
     def __enter__(self):
+        self.traces.start()
         self.thread.start()
         return self
 
@@ -65,6 +70,17 @@ class JobWorker:
         self.stopping.set()
         self.wake.set()
         self.thread.join()
+        self.traces.stop()
+
+    def submit(self, key: str, payload: dict) -> str:
+        # A periodic queue scan can see the commit before the API thread wakes
+        # us. Publish the receipt before allowing the new job to be claimed.
+        with self._admission:
+            job_id, created = self.store.enqueue(key, payload)
+            self.traces.request("request.accepted" if created else "request.reused", payload["type"], job_id)
+        if created:
+            self.wake.set()
+        return job_id
 
     def _run(self) -> None:
         while not self.stopping.is_set():
@@ -97,7 +113,8 @@ class JobWorker:
 
     def _start(self, job_id: str) -> None:
         try:
-            payload = self.store.claim(job_id)
+            with self._admission:
+                payload = self.store.claim(job_id)
         except sqlite3.Error:
             attempts = self.claim_errors.get(job_id, 0) + 1
             self.claim_errors[job_id] = attempts
@@ -107,15 +124,18 @@ class JobWorker:
         self.claim_errors.pop(job_id, None)
         if payload is None:
             return
+        trace = self.traces.claim(job_id, payload)
         if not self.capacity.acquire(blocking=False):
             self.pending[job_id] = PendingWrite(_retryable("WORKER_BUSY", "이전 분석 호출이 지연되고 있습니다. 잠시 후 다시 시도해 주세요."))
+            self.traces.close(job_id, self.pending[job_id].outcome)
             return
         active = Active(job_id, monotonic() + self.timeout, Future())
         self.active = active
 
         def calculate() -> None:
             try:
-                outcome = self.calculate(job_id, payload)
+                with bind_trace(trace):
+                    outcome = self.calculate(job_id, payload)
             except Exception:
                 logger.exception("Unexpected worker error for %s", job_id)
                 outcome = _retryable("ANALYSIS_INTERRUPTED", "분석을 완료하지 못했습니다. 다시 시도해 주세요.")
@@ -130,6 +150,7 @@ class JobWorker:
             self.capacity.release()
             self.active = None
             self.pending[job_id] = PendingWrite(_retryable("WORKER_BUSY", "분석을 시작하지 못했습니다. 다시 시도해 주세요."))
+            self.traces.close(job_id, self.pending[job_id].outcome)
 
     def _collect(self) -> None:
         active = self.active
@@ -145,6 +166,7 @@ class JobWorker:
             outcome = _retryable("ANALYSIS_TIMEOUT", "분석 제한 시간이 지났습니다. 새 시도로 다시 접수해 주세요.")
         # Forget the future. A late calculation cannot overwrite a timeout.
         self.pending[active.job_id] = PendingWrite(outcome)
+        self.traces.close(active.job_id, outcome)
         self.active = None
 
     def _queue_claim_failure(self, job_id: str) -> None:
@@ -153,6 +175,7 @@ class JobWorker:
             _retryable("CLAIM_FAILED", "작업 인수 결과를 확인할 수 없습니다. 새 시도로 접수해 주세요."),
             claim_failed=True,
         )
+        self.traces.close(job_id, self.pending[job_id].outcome)
 
     def _resolve_failed_claim(self, job_id: str, failure: dict) -> bool:
         # No calculation was launched for this ID. A lost acknowledgement,
@@ -176,6 +199,7 @@ class JobWorker:
                     failure = write.outcome.model_dump(mode="json")
                     if write.claim_failed:
                         if not self._resolve_failed_claim(job_id, failure):
+                            self.traces.retry(job_id, write.attempts + 1)
                             write.retry_at = monotonic() + RECHECK_SECONDS
                             continue
                     elif write.attempts >= MAX_ATTEMPTS:
@@ -186,6 +210,7 @@ class JobWorker:
                     self.store.succeed(job_id, write.outcome)
             except sqlite3.Error:
                 write.attempts += 1
+                self.traces.retry(job_id, write.attempts)
                 write.retry_at = monotonic() + min(5.0, RECHECK_SECONDS * write.attempts)
                 if write.attempts == MAX_ATTEMPTS:
                     logger.exception("Unable to persist analysis %s", job_id)
@@ -196,3 +221,4 @@ class JobWorker:
                 # If even a failure can't be saved, keep retrying when SQLite recovers.
             else:
                 del self.pending[job_id]
+                self.traces.persisted(job_id)
