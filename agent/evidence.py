@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, ValidationError
 
+from . import trace_callbacks as observe
 from .analysis import DocumentReader, Source
 from .citations import contains_quote
 from .contracts import (
@@ -130,9 +131,12 @@ class Target:
             return "DUPLICATE_QUOTE"
         return None
 
-    def restore(self, quote: Quote, blocks: dict[str, ReadBlock]) -> None:
+    def restore(self, quote: Quote, blocks: dict[str, ReadBlock], *, repaired: bool = False) -> None:
         self.used.add(self.key(quote, blocks[quote.blockId]))
         self.refs[self.index] = blocks[quote.blockId].original.model_copy(update={"excerpt": quote.excerpt})
+        observe.linked(
+            self.path, quote.blockId, blocks[quote.blockId], repaired, self.context.get("checklistItemId"),
+        )
 
 
 def _targets(payload: dict) -> Iterator[Target]:
@@ -183,7 +187,7 @@ def request_repair(model_name: str, prompt: str) -> Corrections:
         "확실한 근거가 없으면 citation을 null로 두세요."
     )
     return model.with_structured_output(Corrections, method="json_schema", strict=True).invoke(
-        [("system", system), ("user", prompt)]
+        [("system", system), ("user", prompt)], **observe.repair_config()
     )
 
 
@@ -203,6 +207,7 @@ def _candidates(target: Target, quote: Quote | None, blocks: dict[str, ReadBlock
 
 
 def _warn(path: str, reason: str, attempt: int) -> None:
+    observe.record("evidence.invalid", path=None if path == "repair" else path, reasonCode=reason, attempt=attempt)
     logger.warning("evidence_invalid analysis_id=%s path=%s reason=%s attempt=%d",
                    analysis_id.get(), path, reason, attempt)
 
@@ -255,6 +260,16 @@ def resolve_evidence(
     for issue in issues:
         issue["alreadyCited"] = sorted(text for _, text in pending[issue["target"]].used)
     prompt = _repair_prompt(issues, blocks)
+    observe.record("repair.requested", count=len(pending))
+    with observe.validating("repair"):
+        _repair(model_name, prompt, pending, issues, blocks)
+    logger.info("evidence_repaired analysis_id=%s count=%d", analysis_id.get(), len(pending))
+    return payload
+
+
+def _repair(
+    model_name: str, prompt: str, pending: dict[str, Target], issues: list[dict], blocks: dict[str, ReadBlock],
+) -> None:
     try:
         response = Corrections.model_validate(request_repair(model_name, prompt))
     except ValidationError:
@@ -271,6 +286,4 @@ def resolve_evidence(
         if quote is None or problem or quote.blockId not in issue["candidates"]:
             _warn(target.path, problem or "OUTSIDE_CANDIDATES", 1)
             raise ValueError("재검토한 근거가 실제 읽은 원문과 일치하지 않습니다.")
-        target.restore(quote, blocks)
-    logger.info("evidence_repaired analysis_id=%s count=%d", analysis_id.get(), len(pending))
-    return payload
+        target.restore(quote, blocks, repaired=True)

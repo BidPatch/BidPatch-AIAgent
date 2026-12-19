@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from . import trace_callbacks as observe
 from .analysis import DEFAULT_MODEL, DocumentReader
 from .contracts import InitialChecklistResult
 from .evidence import InitialDraft, notice_blocks, resolve_evidence
@@ -83,13 +84,17 @@ def analyze_initial_checklist(
         response_format=InitialDraft,
     )
     instructions = f"공고 버전 ID {documents.noticeVersionId}의 최초 체크리스트를 작성하세요."
-    state = agent.invoke({"messages": [{"role": "user", "content": instructions}]})
-    structured = state.get("structured_response")
-    if structured is None:
-        raise ValueError("에이전트의 최초 체크리스트 응답을 받을 수 없습니다.")
-    draft = InitialDraft.model_validate(structured)
-    _validate_input(draft, documents, reader)
+    state = observe.invoke_analysis(
+        agent, instructions, model_name, reader, duplicates=documents.duplicate_attachment_ids,
+    )
+    with observe.validating("draft"):
+        structured = state.get("structured_response")
+        if structured is None:
+            raise ValueError("에이전트의 최초 체크리스트 응답을 받을 수 없습니다.")
+        draft = InitialDraft.model_validate(structured)
+        _validate_input(draft, documents, reader)
     blocks = notice_blocks(reader, {"current": documents.noticeVersionId}, documents.attachments)
-    result = InitialChecklistResult.model_validate(resolve_evidence(draft, blocks, model_name))
-    _validate_result(result, documents, reader)
+    with observe.validating("result"):
+        result = InitialChecklistResult.model_validate(resolve_evidence(draft, blocks, model_name))
+        _validate_result(result, documents, reader)
     return result

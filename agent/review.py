@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from . import trace_callbacks as observe
 from .analysis import DEFAULT_MODEL, prepare_document_for_reading, read_document_page
 from .citations import contains_quote
 from .contracts import DocumentEvidence, DocumentReviewResult
@@ -105,8 +106,10 @@ def _validate_result(
     gaps = {(doc.document_id, block.locator) for doc in reader.documents.values()
             for block in doc.blocks if block.has_inline_gap}
     validated = []
-    for item_id, checklist_item in checklist_items.items():
+    for index, (item_id, checklist_item) in enumerate(checklist_items.items(), 1):
         finding = reviewed_items[item_id]
+        proposed = finding.status
+        adjustment = None
         if not finding.reason.strip():
             raise ValueError("각 검토 항목의 판단 이유가 필요합니다.")
         if any(ref not in checklist_item.evidence for ref in finding.noticeEvidence):
@@ -120,6 +123,7 @@ def _validate_result(
 
         affected = [ref for ref in finding.documentEvidence if (ref.documentId, ref.location) in gaps]
         if affected and finding.status in {"SATISFIED", "NEEDS_UPDATE"}:
+            adjustment = "INLINE_GAP"
             locations = ", ".join(f"{reader.documents[ref.documentId].name} {ref.location}" for ref in affected)
             finding = finding.model_copy(update={
                 "status": "NEEDS_CONFIRMATION",
@@ -127,6 +131,7 @@ def _validate_result(
                 "nextAction": f"{locations}의 원문을 확인해 주세요.",
             })
         elif finding.status == "MISSING" and incomplete:
+            adjustment = "PARTIAL_DOCUMENT"
             finding = finding.model_copy(update={
                 "status": "NEEDS_CONFIRMATION",
                 "reason": "문서 일부를 읽지 못해 증빙 누락 여부를 확정할 수 없습니다.",
@@ -137,12 +142,22 @@ def _validate_result(
         if finding.status == "SATISFIED":
             problem = evidence_conflict(checklist_item, finding.documentEvidence, reader.read_text)
             if problem:
+                adjustment = "EVIDENCE_CONFLICT"
                 finding = finding.model_copy(update={
                     "status": "NEEDS_CONFIRMATION",
                     "reason": problem,
                     "nextAction": f"‘{checklist_item.title}’의 기준과 해당 서류의 근거를 다시 확인해 주세요.",
                 })
         validated.append(finding.model_copy(update={"noticeEvidence": checklist_item.evidence}))
+        if adjustment:
+            observe.record(
+                "decision.adjusted", item=f"Q{index:02d}", proposed=proposed, final=finding.status,
+                reasonCode=adjustment,
+            )
+        observe.record(
+            "decision.reviewed", item=f"Q{index:02d}", final=finding.status,
+            count=len(checklist_item.evidence), documentEvidenceCount=len(finding.documentEvidence),
+        )
 
     return result.model_copy(update={"items": validated})
 
@@ -177,20 +192,22 @@ def analyze_document_review(
         f"검토 기준 공고 noticeVersionId {inputs.checklist.noticeVersionId}\n"
         f"검토 ID {inputs.review_id}의 요건과 업로드 파일을 대조하세요."
     )
-    state = agent.invoke({"messages": [{"role": "user", "content": instructions}]})
-    structured = state.get("structured_response")
-    if structured is None:
-        raise ValueError("에이전트의 업로드 서류 검토 응답을 받을 수 없습니다.")
-    draft = ReviewDraft.model_validate(structured)
-    _validate_input(draft, inputs, reader)
+    state = observe.invoke_analysis(agent, instructions, model_name, reader, checklist=inputs.checklist)
+    with observe.validating("draft"):
+        structured = state.get("structured_response")
+        if structured is None:
+            raise ValueError("에이전트의 업로드 서류 검토 응답을 받을 수 없습니다.")
+        draft = ReviewDraft.model_validate(structured)
+        _validate_input(draft, inputs, reader)
     blocks = {
         key: ReadBlock("submission", DocumentEvidence(
             documentId=document_id, location=locator, excerpt=reader.read_text[document_id, locator],
         ))
         for key, (document_id, locator) in reader.read_blocks.items()
     }
-    resolved = resolve_evidence(
-        draft, blocks, model_name, review_items={item.id: item for item in inputs.checklist.items},
-    )
-    result = DocumentReviewResult.model_validate(resolved)
-    return _validate_result(result, inputs, reader)
+    with observe.validating("result"):
+        resolved = resolve_evidence(
+            draft, blocks, model_name, review_items={item.id: item for item in inputs.checklist.items},
+        )
+        result = DocumentReviewResult.model_validate(resolved)
+        return _validate_result(result, inputs, reader)
