@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from datetime import date, datetime, time
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 
 from .analysis import DocumentBlock
@@ -12,6 +14,9 @@ from .hwp_parser import OLE2_SIGNATURE
 
 _GAP = "\0"
 _TIME_FORMAT_CHARS = frozenset({"h", "H", "s", "S"})
+_NUMBER_DISPLAY = re.compile(
+    r'(?P<group>#,##)?(?P<integer>0+)(?:\.(?P<fraction>0*#*))?(?P<percent>%)?(?:"(?P<unit>[^"]*)")?'
+)
 
 
 def _is_encrypted_ole2_xlsx(data: bytes) -> bool:
@@ -54,10 +59,30 @@ def _format_value(value: object, number_format: str | None = None) -> str:
         return value.isoformat()
     if isinstance(value, time):
         return value.strftime("%H:%M:%S" if value.second else "%H:%M")
-    if isinstance(value, float):
-        if value.is_integer():
-            return str(int(value))
-        return format(value, "f").rstrip("0").rstrip(".")
+    if isinstance(value, (int, float)):
+        number = Decimal(str(value))
+        if not number_format or number_format.casefold() in {"general", "@"}:
+            raw = format(number, "f")
+            return raw.rstrip("0").rstrip(".") if "." in raw else raw
+        display = _NUMBER_DISPLAY.fullmatch(number_format)
+        if not display:
+            # Complex/conditional displays can change the value and even
+            # hide it entirely. Do not pass a guessed rendering as proof.
+            return _GAP
+        if display["percent"]:
+            number *= 100
+        fraction = display["fraction"] or ""
+        places = len(fraction)
+        if number.adjusted() + places > 25 or places > 20:
+            return _GAP
+        rounded = number.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+        integer, _, decimal = format(abs(rounded), "f").partition(".")
+        integer = integer.zfill(len(display["integer"]))
+        if display["group"]:
+            integer = format(int(integer), ",")
+        decimal = decimal.rstrip("0").ljust(fraction.count("0"), "0")
+        text = ("-" if rounded < 0 else "") + integer + ("." + decimal if decimal else "")
+        return text + (display["percent"] or "") + (display["unit"] or "")
     return str(value).strip()
 
 
@@ -144,6 +169,9 @@ def parse_xlsx(data: bytes) -> list[DocumentBlock]:
 
                 fmt = cell_val.number_format if cell_val is not None else None
                 formatted = _format_value(raw_val, fmt)
+                if formatted == _GAP:
+                    incomplete = True
+                    row_has_gap = True
                 if formatted:
                     parts.append(formatted)
 

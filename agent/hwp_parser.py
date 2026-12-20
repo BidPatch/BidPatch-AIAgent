@@ -189,7 +189,18 @@ def _decode_para_text(payload: bytes) -> list[tuple[str, str]]:
         if code < 32:
             pos += 2
             continue
-        text_buf.append(chr(code))
+        if 0xD800 <= code <= 0xDFFF:
+            # A supplementary bullet spans two UTF-16 units. Never consume a
+            # following control or join evidence across an unpaired surrogate.
+            if code <= 0xDBFF and pos + 4 <= length:
+                low = struct.unpack_from("<H", payload, pos + 2)[0]
+                if 0xDC00 <= low <= 0xDFFF:
+                    text_buf.append(payload[pos : pos + 4].decode("utf-16-le"))
+                    pos += 4
+                    continue
+            text_buf.append(_GAP)
+        else:
+            text_buf.append(chr(code))
         pos += 2
 
     flush()
@@ -241,7 +252,7 @@ def _split_direct_controls(para_records: list[_Record], ctrl_level: int) -> list
     return controls
 
 
-def _table_rows(ctrl_level: int, subtree: list[_Record]) -> list[list[list[_Record]]]:
+def _table_rows(ctrl_level: int, subtree: list[_Record]) -> list[tuple[int, list[list[_Record]]]]:
     """Group cell record slices by physical row index."""
     cell_level = ctrl_level + 1
     row_counts: list[int] = []
@@ -274,11 +285,11 @@ def _table_rows(ctrl_level: int, subtree: list[_Record]) -> list[list[list[_Reco
         return []
 
     if row_counts and sum(row_counts) == len(cells):
-        grouped: list[list[list[_Record]]] = []
+        grouped = []
         cursor = 0
-        for count in row_counts:
+        for row_number, count in enumerate(row_counts, 1):
             row_slice = cells[cursor : cursor + count]
-            grouped.append([cell_recs for _, _, cell_recs in row_slice])
+            grouped.append((row_number, [cell_recs for _, _, cell_recs in row_slice]))
             cursor += count
         return grouped
 
@@ -288,8 +299,8 @@ def _table_rows(ctrl_level: int, subtree: list[_Record]) -> list[list[list[_Reco
         col_key = col_addr if col_addr is not None else order
         by_row.setdefault(row_key, []).append((col_key, order, cell_recs))
     return [
-        [cell_recs for _, _, cell_recs in sorted(row_cells, key=lambda item: (item[0], item[1]))]
-        for _, row_cells in sorted(by_row.items())
+        (row + 1, [records for _, _, records in sorted(row_cells, key=lambda item: (item[0], item[1]))])
+        for row, row_cells in sorted(by_row.items())
     ]
 
 
@@ -338,11 +349,21 @@ def parse_hwp(data: bytes) -> list[DocumentBlock]:
     incomplete = False
     multi_section = len(section_records) > 1
 
-    def add_text(locator: str, text: str) -> None:
+    def paragraph_tokens(payload: bytes) -> list[tuple[str, str]]:
+        nonlocal incomplete
+        tokens = _decode_para_text(payload)
+        # An entirely damaged paragraph leaves no block to carry an inline gap.
+        if any(kind == "text" and _GAP in value for kind, value in tokens):
+            incomplete = True
+        return tokens
+
+    def add_text(locator: str, text: str, previous_locator: str | None = None) -> None:
         fragments = [part.strip() for part in text.split(_GAP) if part.strip()]
         for index, part in enumerate(fragments, start=1):
             location = f"{locator} · 조각 {index}" if len(fragments) > 1 else locator
             block = DocumentBlock(locator=location, text=part)
+            if previous_locator and previous_locator != locator:
+                block.record_previous_locator(previous_locator + location[len(locator):])
             if _GAP in text:
                 block.mark_inline_gap()
             blocks.append(block)
@@ -398,7 +419,7 @@ def parse_hwp(data: bytes) -> list[DocumentBlock]:
             return f"\n{text}\n" if text else ""
         if cid == "tbl ":
             rows = table_to_rows(ctrl_level, subtree)
-            text = "\n".join(row for row in rows if row)
+            text = "\n".join(row for _, row in rows if row)
             return f"\n{text}\n" if text else ""
         if cid == "gso ":
             text = extract_gso_text(ctrl_level, subtree)
@@ -414,13 +435,13 @@ def parse_hwp(data: bytes) -> list[DocumentBlock]:
             return _GAP
         return ""
 
-    def table_to_rows(ctrl_level: int, subtree: list[_Record]) -> list[str]:
+    def table_to_rows(ctrl_level: int, subtree: list[_Record]) -> list[tuple[int, str]]:
         cell_level = ctrl_level + 1
-        rows: list[str] = []
-        for row_cells in _table_rows(ctrl_level, subtree):
+        rows = []
+        for row_number, row_cells in _table_rows(ctrl_level, subtree):
             cell_texts = [records_to_text(cell_recs, cell_level) for cell_recs in row_cells]
             if any(text.replace(_GAP, "").strip() for text in cell_texts):
-                rows.append(" | ".join(cell_texts))
+                rows.append((row_number, " | ".join(cell_texts)))
         return rows
 
     def match_control(
@@ -445,7 +466,7 @@ def parse_hwp(data: bytes) -> list[DocumentBlock]:
         )
         parts: list[str] = []
         if para_text_rec is not None:
-            for kind, value in _decode_para_text(para_text_rec.payload):
+            for kind, value in paragraph_tokens(para_text_rec.payload):
                 if kind == "text":
                     parts.append(value)
                 else:
@@ -483,8 +504,9 @@ def parse_hwp(data: bytes) -> list[DocumentBlock]:
         def emit_table(ctrl_level: int, subtree: list[_Record]) -> None:
             nonlocal table_number
             table_number += 1
-            for row_idx, row in enumerate(table_to_rows(ctrl_level, subtree), start=1):
-                add_text(f"{table_prefix}표 {table_number} {row_idx}행", row)
+            prefix = f"{table_prefix}표 {table_number} "
+            for old_index, (row_idx, row) in enumerate(table_to_rows(ctrl_level, subtree), start=1):
+                add_text(f"{prefix}{row_idx}행", row, f"{prefix}{old_index}행")
 
         ctrl_level = base_level + 1
         for para_records in _split_paragraphs(records, base_level):
@@ -495,7 +517,7 @@ def parse_hwp(data: bytes) -> list[DocumentBlock]:
             )
             chunks: list[str] = []
             if para_text_rec is not None:
-                for kind, value in _decode_para_text(para_text_rec.payload):
+                for kind, value in paragraph_tokens(para_text_rec.payload):
                     if kind == "text":
                         chunks.append(value)
                         continue

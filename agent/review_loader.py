@@ -5,7 +5,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .analysis import Document
+from .analysis import Document, prepare_document_for_reading
+from .citations import contains_quote
 from .contracts import (
     DocumentReviewRequest,
     Identifier,
@@ -14,7 +15,10 @@ from .contracts import (
     WireModel,
 )
 from .document_parser import DocumentParseError, parse_document
-from .notice_loader import NoticeFile, NoticeInputError, OriginalFiles, inferred_file_name
+from .notice_loader import (
+    NoticeFile, NoticeInputError, NoticeManifest, NoticeVersion, OriginalFiles,
+    inferred_file_name, load_initial_version,
+)
 
 
 class ReviewInputError(ValueError):
@@ -27,6 +31,7 @@ class ReviewSource(WireModel):
     id: Identifier
     checklist: ReviewChecklist
     documents: list[NoticeFile]
+    history: NoticeManifest | None = None
 
 
 class ReviewManifest(WireModel):
@@ -68,11 +73,69 @@ def load_review_input(
     return load_pinned_review(review, root)
 
 
+def _manifest_previous(review: ReviewSource) -> NoticeVersion | None:
+    if not review.history:
+        return None
+    versions = review.history.versions
+    pinned = next((v for v in versions if v.id == review.checklist.noticeVersionId), None)
+    if not pinned:
+        return None
+    return next((v for v in versions if v.notice_number == pinned.notice_number
+                 and v.version_number + 1 == pinned.version_number), None)
+
+
+def _verify_history(review: ReviewSource, root: Path, previous: NoticeVersion | None) -> None:
+    """A previous ID identifies one stored owner. It never authorizes a whole version."""
+    checklist = review.checklist
+    historical = [(item, ref) for item in checklist.items for ref in item.evidence
+                  if ref.noticeVersionId != checklist.noticeVersionId]
+    if not historical:
+        return
+    linked = [item.previousItemId for item in checklist.items if item.previousItemId is not None]
+    if len(linked) != len(set(linked)):
+        raise ReviewInputError("INVALID_REVIEW_INPUT", "같은 이전 항목에 여러 요건이 연결되어 있습니다.")
+    previous = previous or _manifest_previous(review)
+    if previous is None or previous.id == checklist.noticeVersionId:
+        raise ReviewInputError("INVALID_REVIEW_INPUT", "직전 공고와 기준 항목의 이전 근거를 확인해 주세요.")
+    owners = {}
+    prior = previous.checklist
+    if prior is not None and prior.status == "READY":
+        owners = {item.id: item.evidence for item in prior.items}
+        if prior.noticeVersionId != previous.id or len(owners) != len(prior.items):
+            raise ReviewInputError("INVALID_REVIEW_INPUT", "직전 체크리스트의 버전 또는 항목 ID가 올바르지 않습니다.")
+    direct = []
+    for item, ref in historical:
+        if item.previousItemId is not None:
+            if item.previousItemId not in owners:
+                raise ReviewInputError("INVALID_REVIEW_INPUT", "연결된 이전 항목을 확인할 수 없습니다.")
+            if ref in owners[item.previousItemId]:
+                continue
+            if any(ref in evidence for evidence in owners.values()):
+                raise ReviewInputError("INVALID_REVIEW_INPUT", "다른 이전 항목의 저장 근거를 재사용할 수 없습니다.")
+        if ref.noticeVersionId != previous.id:
+            raise ReviewInputError("INVALID_REVIEW_INPUT", "연결된 이전 항목의 저장 근거와 일치하지 않습니다.")
+        direct.append(ref)
+
+    # Partial amendments may cite an unchanged passage of the immediate
+    # predecessor directly, even if there was no READY checklist for it.
+    if direct:
+        try:
+            source = load_initial_version(previous, root, infer_body_format=True)
+        except NoticeInputError as exc:
+            raise ReviewInputError(exc.code, "직전 공고 원문을 검증할 수 없습니다.") from exc
+        blocks = {(source.attachments[doc.document_id], block.locator): block
+                  for doc in source.current.documents for block in prepare_document_for_reading(doc).blocks}
+        for ref in direct:
+            block = blocks.get((ref.attachmentId, ref.location))
+            if not block or block.has_inline_gap or not contains_quote(block.text, ref.excerpt, block):
+                raise ReviewInputError("INVALID_REVIEW_INPUT", "직전 공고 원문의 위치 또는 인용문이 일치하지 않습니다.")
+
+
 def load_pinned_review(
     review: ReviewSource,
     document_root: Path,
     *,
-    verified_previous_sources: frozenset[tuple[str, str | None]] = frozenset(),
+    previous: NoticeVersion | None = None,
 ) -> ReviewInput:
     checklist = review.checklist
     if checklist.status != "READY":
@@ -82,10 +145,6 @@ def load_pinned_review(
     for item in checklist.items:
         if not item.title.strip() or not item.evidence or any(
             not ref.location.strip() or not ref.excerpt.strip()
-            or (
-                item.previousItemId is None and ref.noticeVersionId != checklist.noticeVersionId
-                and (ref.noticeVersionId, ref.attachmentId) not in verified_previous_sources
-            )
             for ref in item.evidence
         ):
             raise ReviewInputError("INVALID_REVIEW_INPUT", "기준 항목의 제목과 공고 원문 근거를 확인해 주세요.")
@@ -97,13 +156,14 @@ def load_pinned_review(
         raise ReviewInputError("INVALID_REVIEW_INPUT", "기준 체크리스트의 항목 ID가 중복되어 있습니다.")
     if len({file.id for file in review.documents}) != len(review.documents):
         raise ReviewInputError("INVALID_REVIEW_INPUT", "이 검토에 같은 문서 ID가 중복되어 있습니다.")
+    _verify_history(review, document_root, previous)
     documents: list[Document] = []
     originals = OriginalFiles(document_root)
     digests: set[str] = set()
     for file in review.documents:
         try:
             _, data = originals.read(file, file.id)
-            if data is None:
+            if data is None or originals.digest(file) in digests:
                 continue
             name = file.file_name if Path(file.file_name).suffix else inferred_file_name(file.file_name, data)
             blocks = parse_document(data, name, require_pdf_text_on_content_pages=True)
@@ -118,8 +178,9 @@ def load_pinned_review(
             ) from exc
         # Re-uploading the exact same proof under another key must not increase its quantity.
         digest = originals.digest(file)
-        if digest not in digests:
-            digests.add(digest)
-            documents.append(Document(document_id=file.id, name=file.file_name, blocks=blocks))
+        digests.add(digest)
+        documents.append(Document(document_id=file.id, name=file.file_name, blocks=blocks).pin_source(
+            file.storage_key, digest,
+        ))
 
     return ReviewInput(review_id=review.id, checklist=checklist, documents=documents)

@@ -82,10 +82,11 @@ def _normalize_entry(href: str) -> str:
     return "/".join(parts)
 
 
-def _section_roots(archive: ZipFile) -> list[ET.Element]:
+def _section_roots(archive: ZipFile) -> tuple[list[tuple[int, ET.Element]], bool]:
     names = set(archive.namelist())
-    ordered_paths: list[str] = []
+    ordered_paths: list[str | None] = []
     seen: set[str] = set()
+    incomplete = False
 
     if "Contents/content.hpf" in names:
         hpf = ET.fromstring(archive.read("Contents/content.hpf"))
@@ -95,29 +96,39 @@ def _section_roots(archive: ZipFile) -> list[ET.Element]:
                 item_id = el.attrib.get("id")
                 href = el.attrib.get("href")
                 if item_id and href:
-                    manifest[item_id] = href
+                    path = _normalize_entry(href)
+                    if path not in names and not path.startswith("Contents/"):
+                        path = _normalize_entry(f"Contents/{href}")
+                    manifest[item_id] = path
+                    if _SECTION_FILE.match(path) and path not in names:
+                        incomplete = True
         for el in hpf.iter():
             if _local(el.tag) == "itemref":
-                href = manifest.get(el.attrib.get("idref", ""))
-                if not href:
-                    continue
-                candidate = _normalize_entry(href)
+                candidate = manifest.get(el.attrib.get("idref", ""))
                 if candidate not in names:
-                    candidate = _normalize_entry(f"Contents/{href}")
-                if candidate in names and candidate not in seen:
+                    incomplete = True
+                    if not candidate or _SECTION_FILE.match(candidate):
+                        ordered_paths.append(None)
+                elif candidate not in seen:
                     seen.add(candidate)
                     ordered_paths.append(candidate)
 
-    roots: list[ET.Element] = []
+    roots = []
+    index = 0
     for path in ordered_paths:
+        if path is None:
+            incomplete = True
+            index += 1
+            continue
         if not path.lower().endswith(".xml"):
             continue
         root = ET.fromstring(archive.read(path))
         if _local(root.tag) == "sec":
-            roots.append(root)
-
-    if roots:
-        return roots
+            index += 1
+            roots.append((index, root))
+        elif _SECTION_FILE.match(path):
+            incomplete = True
+            index += 1
 
     fallback: list[tuple[int, str]] = []
     for name in archive.namelist():
@@ -125,11 +136,17 @@ def _section_roots(archive: ZipFile) -> list[ET.Element]:
         if match:
             fallback.append((int(match.group(1)), name))
     fallback.sort()
-    for _, path in fallback:
+    if any(number != index for index, (number, _) in enumerate(fallback)):
+        incomplete = True
+    if roots:
+        return roots, incomplete or any(path not in seen for _, path in fallback)
+    for number, path in fallback:
         root = ET.fromstring(archive.read(path))
         if _local(root.tag) == "sec":
-            roots.append(root)
-    return roots
+            roots.append((number + 1, root))
+        else:
+            incomplete = True
+    return roots, incomplete
 
 
 def _linear_equation(equation_el: ET.Element) -> str | None:
@@ -149,14 +166,13 @@ def parse_hwpx(data: bytes) -> list[DocumentBlock]:
     with ZipFile(BytesIO(data)) as archive:
         if _is_encrypted_hwpx(archive):
             raise DocumentParseError("ENCRYPTED_DOCUMENT", "암호화된 HWPX를 열 수 없습니다.")
-        sections = _section_roots(archive)
+        sections, incomplete = _section_roots(archive)
 
     if not sections:
         raise DocumentParseError("DOCUMENT_PARSE_FAILED", "HWPX 본문 구역을 찾을 수 없습니다.")
 
     blocks: list[DocumentBlock] = []
-    incomplete = False
-    multi_section = len(sections) > 1
+    multi_section = incomplete or len(sections) > 1
 
     def add_text(locator: str, text: str) -> None:
         fragments = [part.strip() for part in text.split(_GAP) if part.strip()]
@@ -402,7 +418,7 @@ def parse_hwpx(data: bytes) -> list[DocumentBlock]:
         "footNote": "각주",
         "endNote": "미주",
     }
-    for sec_idx, sec_root in enumerate(sections, start=1):
+    for sec_idx, sec_root in sections:
         extras: list[tuple[str, ET.Element]] = []
         section_prefix = f"{sec_idx}구역 " if multi_section else ""
         extract_blocks(sec_root, f"{section_prefix}본문", section_prefix, extras=extras)

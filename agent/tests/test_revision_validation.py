@@ -610,6 +610,9 @@ class RevisionValidationTests(unittest.TestCase):
 
         def make_agent(pages, **options):
             self.assertIs(options["response_format"], RevisionDraft)
+            self.assertIn("확정할 수 없으면 dueAt은 null", options["system_prompt"])
+            self.assertIn("내용 요건에 마감 확인 메모를 덧붙이거나", options["system_prompt"])
+            self.assertNotIn("NEEDS_CONFIRMATION", options["system_prompt"])
             list_documents, read_document, read_previous_checklist = options["tools"]
 
             def invoke(_):

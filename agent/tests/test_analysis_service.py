@@ -83,6 +83,8 @@ class AnalysisServiceTests(unittest.TestCase):
                 self.assertEqual(logs.records[0].getMessage(), (
                     f"analysis_failed analysis_id=job-1 type=DOCUMENT_REVIEW "
                     f"category={category} exception={type(error).__name__}"
+                    + {"notice_coverage": " reasonCode=NOTICE_COVERAGE",
+                       "validation": " reasonCode=VALIDATION_FAILED"}.get(category, "")
                 ))
                 self.assertIsNone(logs.records[0].exc_info)
                 self.assertIsInstance(result, AnalysisFailure)
@@ -90,7 +92,7 @@ class AnalysisServiceTests(unittest.TestCase):
                 self.assertEqual(result.retryable, retryable)
                 self.assertNotIn("private details", result.detail)
                 if isinstance(error, NoticeCoverageError):
-                    self.assertEqual(result.detail, f"공고 요건 재검토가 필요합니다. {error}")
+                    self.assertNotIn(str(error), result.detail)
 
     def test_malformed_request_never_logs_raw_fields_or_pydantic_inputs(self):
         for kind in ("private details", ["private details"]):

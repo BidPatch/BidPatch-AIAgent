@@ -179,7 +179,22 @@ class DocumentReviewTests(unittest.TestCase):
             with self.subTest(items=items), self.assertRaises(ReviewInputError):
                 self._validate_finding("SATISFIED")
         self.checklist["items"] = [{**item, "evidence": [foreign], "previousItemId": "old"}]
+        with self.assertRaises(ReviewInputError):
+            self._validate_finding("NEEDS_CONFIRMATION")
+        history = {"versions": [
+            {"id": f"nv_0{i}", "notice_number": "notice", "version_number": i, "official_revision": None,
+             "body": {"id": "body", "file_name": "body.docx", "storage_key": "body"}, "attachments": []}
+            for i in (1, 2)
+        ]}
+        self.reviews[0]["history"] = history
+        history["versions"][0]["checklist"] = {
+            "id": "previous", "noticeVersionId": "nv_01", "status": "READY",
+            "items": [{**item, "id": "old", "evidence": [foreign]}],
+        }
         self.assertEqual(self._validate_finding("NEEDS_CONFIRMATION").noticeEvidence[0].noticeVersionId, "nv_01")
+        history["versions"][0]["notice_number"] = "unrelated"
+        with self.assertRaises(ReviewInputError):
+            self._validate_finding("NEEDS_CONFIRMATION")
 
     @contextmanager
     def _client(self, make_agent):
@@ -264,6 +279,58 @@ class DocumentReviewTests(unittest.TestCase):
                     replay = self._submit(client, f"rev_{count}")
                     self.assertEqual(replay.json()["analysisId"], accepted.json()["analysisId"])
             self.assertEqual(create_agent.call_count, 2)
+
+    def test_missing_deadline_is_not_a_blanket_hold_on_content_review(self):
+        # A saved checklist may include an older scheduling note in its criteria.
+        # Script the model replies to verify the submitted prompt and downstream handling.
+        doc = Document()
+        promise = "웹 접근성 미준수 항목을 하자보수 기간 내에 시정합니다."
+        doc.add_paragraph(promise)
+        doc.save(self.documents / "proof-1.docx")
+        template = self.checklist["items"][0]
+        rows = [
+            ("plan", "시정 계획", "시정 계획을 명시해야 한다. 기술제안서 제출 마감일시는 별도 확인이 필요하다.",
+             "시정 계획을 명시해야 한다.", "SATISFIED", None),
+            ("cost", "무상 시정", "무상 시정 계획을 명시해야 한다.",
+             "무상 시정 계획을 명시해야 한다.", "NEEDS_UPDATE", "비용 부담을 명시하세요."),
+            ("period", "유효기간", "제안서가 제출 마감일에 유효해야 한다.",
+             "제안서가 제출 마감일에 유효해야 한다.", "NEEDS_CONFIRMATION", "마감일과 유효기간을 확인하세요."),
+        ]
+        self.checklist["items"] = [
+            {**template, "id": key, "title": title, "criteria": criteria, "position": index,
+             "requiredDocuments": ["기술제안서"], "evidence": [{**NOTICE_EVIDENCE, "excerpt": excerpt}]}
+            for index, (key, title, criteria, excerpt, _, _) in enumerate(rows, 1)
+        ]
+
+        def make_agent(**options):
+            prompt = options["system_prompt"]
+            self.assertNotIn("기한이 불명확하면 NEEDS_CONFIRMATION", prompt)
+            self.assertIn("일정이 이 요건의 충족 여부와 무관하면", prompt)
+            self.assertIn("시점이 판정에 꼭 필요한데", prompt)
+            self.assertNotIn("기한만 시간대를 포함하는 ISO 8601", prompt)
+            tools = {tool.__name__: tool for tool in options["tools"]}
+
+            def invoke(_):
+                items = tools["list_checklist_items"]()
+                self.assertTrue(all(item["dueAt"] is None for item in items))
+                self.assertEqual(items[0]["criteria"], rows[0][2])
+                (document,) = tools["list_documents"]()
+                (block,) = tools["read_document"](document["document_id"])["blocks"]
+                self.assertEqual(block["text"], promise)
+                return {"structured_response": {"reviewId": "rev_1", "items": [
+                    {"checklistItemId": key, "status": status, "nextAction": action,
+                     "reason": action or "시정 계획이 명시되어 있습니다.",
+                     "documentEvidence": [{"blockId": block["blockId"], "excerpt": promise}]}
+                    for key, _, _, _, status, action in rows
+                ]}}
+
+            return SimpleNamespace(invoke=invoke)
+
+        with self._client(make_agent) as (client, _):
+            accepted = self._submit(client, "rev_1")
+            job = wait_for_status(client, accepted.headers["Location"], "SUCCEEDED")
+            self.assertEqual([(i["checklistItemId"], i["status"], i["nextAction"]) for i in job["result"]["items"]],
+                             [(key, status, action) for key, _, _, _, status, action in rows])
 
     def test_confirmed_inapplicable_requirement_is_satisfied_with_document_evidence(self):
         proof = Document()

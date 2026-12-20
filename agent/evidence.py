@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Literal
@@ -13,7 +13,10 @@ from typing import Annotated, Literal
 from pydantic import Field, ValidationError
 
 from . import trace_callbacks as observe
-from .analysis import DocumentReader, Source
+from .analysis import DocumentBlock, DocumentReader, Source
+from .deadline_binding import DeadlineBinding
+from .validation import ValidationIssue
+from .validation_capture import capture_repair
 from .citations import contains_quote
 from .contracts import (
     ChangeFields, ChecklistFields, DocumentEvidence, Identifier, NoticeEvidence, Position, ReviewFields,
@@ -36,17 +39,31 @@ class Quote(WireModel):
 RequiredQuotes = Annotated[list[Quote], Field(json_schema_extra={"minItems": 1})]
 
 
+class EmptyReason(WireModel):
+    reason: str
+    evidence: RequiredQuotes
+
+
+class CarriedItem(WireModel):
+    previousItemId: Identifier
+    position: Position
+
+
 class DraftItem(ChecklistFields):
+    deadlineBinding: DeadlineBinding | None = None
     evidence: RequiredQuotes
     position: Position
     previousItemId: Identifier | None
 
 
 class DraftUnit(SubmissionFields):
+    unitCode: Literal["PRICE_BID", "JOINT_AGREEMENT", "PROPOSAL"]
     evidence: RequiredQuotes
 
 
 class DraftChange(ChangeFields):
+    category: Literal["DOCUMENT", "REQUIREMENT", "ELIGIBILITY", "DEADLINE", "RESUBMISSION", "GENERAL"]
+    kind: Literal["ADDED", "UPDATED", "REMOVED"]
     beforeEvidence: list[Quote]
     afterEvidence: RequiredQuotes
     previousItemIds: list[Identifier]
@@ -58,17 +75,25 @@ class DraftReviewItem(ReviewFields):
 
 
 class InitialDraft(WireModel):
+    emptyReason: EmptyReason | None = None
     noticeVersionId: Identifier
     checklistItems: list[DraftItem]
     submissionUnits: list[DraftUnit]
 
 
 class RevisionDraft(WireModel):
+    emptyReason: EmptyReason | None = None
+    # Older saved drafts repeated the original rows and omitted this field.
+    carriedItems: list[CarriedItem] = Field(default_factory=list)
     fromVersionId: Identifier
     toVersionId: Identifier
     changes: list[DraftChange]
     checklistItems: list[DraftItem]
     submissionUnits: list[DraftUnit]
+
+
+def deadline_bindings(draft: InitialDraft | RevisionDraft) -> dict[int, DeadlineBinding]:
+    return {item.position: item.deadlineBinding for item in draft.checklistItems if item.deadlineBinding}
 
 
 class ReviewDraft(WireModel):
@@ -81,6 +106,7 @@ class ReadBlock:
     source: Source | Literal["stored"]
     original: NoticeEvidence | DocumentEvidence
     owner: str | None = None
+    block: DocumentBlock | None = None
 
 
 def notice_blocks(
@@ -91,9 +117,28 @@ def notice_blocks(
         block_id: ReadBlock(source, NoticeEvidence(
             noticeVersionId=versions[source], attachmentId=attachments[document_id], location=locator,
             excerpt=reader.read_text[source, document_id, locator],
-        ))
+        ), block=reader.read_details[source, document_id, locator])
         for block_id, (source, document_id, locator) in reader.read_blocks.items()
     }
+
+
+def validate_empty_reason(
+    has_items: bool, empty_reason: EmptyReason | None, reader: DocumentReader,
+    versions: dict[Source, str], attachments: dict[str, str | None],
+) -> None:
+    if not has_items:
+        if empty_reason is None or not empty_reason.reason.strip() or not empty_reason.evidence:
+            raise ValidationIssue("EMPTY_EVIDENCE", "제출 요건이 없는 경우 판단 이유와 공고 근거가 필요합니다.")
+        blocks = notice_blocks(reader, versions, attachments)
+        for quote in empty_reason.evidence:
+            block = blocks.get(quote.blockId)
+            if (block is None or block.source != "current"
+                    or not contains_quote(block.original.excerpt, quote.excerpt, block.block)):
+                raise ValidationIssue("QUOTE_MISMATCH", "제출 요건이 없다는 근거가 원문과 일치하지 않습니다.")
+            if block.block.has_inline_gap:
+                raise ValidationIssue("INLINE_GAP", "판독이 끊긴 부분으로 제출 의무가 없다고 판단할 수 없습니다.")
+    elif empty_reason is not None:
+        raise ValidationIssue("INVALID_RESPONSE", "제출 요건과 의무 없음의 판단이 동시에 존재합니다.")
 
 
 @dataclass
@@ -125,7 +170,7 @@ class Target:
             return "WRONG_SOURCE"
         if block.source == "stored" and block.original.excerpt != quote.excerpt:
             return "STORED_QUOTE_CHANGED"
-        if not contains_quote(block.original.excerpt, quote.excerpt):
+        if not contains_quote(block.original.excerpt, quote.excerpt, block.block):
             return "QUOTE_MISMATCH"
         if self.key(quote, block) in self.used:
             return "DUPLICATE_QUOTE"
@@ -231,9 +276,14 @@ def _repair_prompt(issues: list[dict], blocks: dict[str, ReadBlock]) -> str:
 def resolve_evidence(
     draft: InitialDraft | RevisionDraft | ReviewDraft, blocks: dict[str, ReadBlock], model_name: str,
     *, review_items: dict[str, StoredChecklistItem] | None = None,
+    repair: Callable[[str, str], Corrections] | None = None,
 ) -> dict:
     """Restore canonical metadata. A repair cannot rewrite any successful slot or decision."""
-    payload = draft.model_dump(mode="json")
+    if isinstance(draft, RevisionDraft) and draft.carriedItems:
+        raise ValidationIssue("PREVIOUS_ITEM_UNREAD", "유지 요건을 저장된 근거와 함께 먼저 복원해야 합니다.")
+    payload = draft.model_dump(mode="json", exclude={"carriedItems", "emptyReason"})
+    for row in payload.get("checklistItems", []):
+        row.pop("deadlineBinding", None)
     pending: dict[str, Target] = {}
     issues = []
     for target in _targets(payload):
@@ -250,7 +300,7 @@ def resolve_evidence(
             target.context["requirement"] = requirement.model_dump(mode="json", exclude={"evidence"})
         candidates = _candidates(target, quote, blocks)
         if not candidates:
-            raise ValueError("해당 항목에 인용할 수 있는 원문이 없습니다.")
+            raise ValidationIssue(problem, "해당 항목에 인용할 수 있는 원문이 없습니다.")
         pending[target.path] = target
         issues.append({"target": target.path, "reason": problem, "row": target.context,
                        "attempted": raw, "candidates": candidates})
@@ -262,16 +312,18 @@ def resolve_evidence(
     prompt = _repair_prompt(issues, blocks)
     observe.record("repair.requested", count=len(pending))
     with observe.validating("repair"):
-        _repair(model_name, prompt, pending, issues, blocks)
+        _repair(model_name, prompt, pending, issues, blocks, repair=repair)
     logger.info("evidence_repaired analysis_id=%s count=%d", analysis_id.get(), len(pending))
     return payload
 
 
 def _repair(
     model_name: str, prompt: str, pending: dict[str, Target], issues: list[dict], blocks: dict[str, ReadBlock],
+    *, repair: Callable[[str, str], Corrections] | None = None,
 ) -> None:
     try:
-        response = Corrections.model_validate(request_repair(model_name, prompt))
+        response = Corrections.model_validate((repair or request_repair)(model_name, prompt))
+        capture_repair(response)
     except ValidationError:
         _warn("repair", "INVALID_RESPONSE", 1)
         raise
@@ -285,5 +337,5 @@ def _repair(
         problem = target.problem(quote, blocks)
         if quote is None or problem or quote.blockId not in issue["candidates"]:
             _warn(target.path, problem or "OUTSIDE_CANDIDATES", 1)
-            raise ValueError("재검토한 근거가 실제 읽은 원문과 일치하지 않습니다.")
+            raise ValidationIssue(problem or "OUTSIDE_CANDIDATES", "재검토한 근거가 실제 읽은 원문과 일치하지 않습니다.")
         target.restore(quote, blocks, repaired=True)

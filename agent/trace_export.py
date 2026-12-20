@@ -89,6 +89,7 @@ def _markdown(s, events, example):
         f"**{MODES[s['executionMode']]}** · {s['sourceMode']} · {s['jobStatus']} · {_verdict(s)}", "",
         f"모델 호출 {models}회 (보정 {s['repairCalls']}회 포함) · 도구 호출 {s['tools']['calls']}회 · 토큰 {token_label}", "",
         version_line, "",
+        "인용 경로와 개수는 실행 기록으로 확인합니다. 실제 발췌와 원문 위치의 일치는 비공개 재생에서 확인하세요.", "",
         *example, "## 입력과 읽기 범위", "",
         "| 문서 | 출처 | 읽은 블록 / 전체 | 판독 상태 |", "|---|---|---|---|",
     ]
@@ -115,6 +116,12 @@ def _markdown(s, events, example):
             action, info = "요건 유지", f"{d['item']} → 최신 {d['position']}번"
         elif name == "analysis.failed":
             action, info = "분석 실패", d["category"]
+            if "reasonCode" in d:
+                info += f" · {d['reasonCode']}"
+            if "position" in d:
+                info += f" · 요건 {d['position']}번"
+            if "index" in d:
+                info += f" · 변경 인덱스 {d['index']}"
         elif name == "job.finalized":
             action, info = "저장 확인", d["jobStatus"]
         else:

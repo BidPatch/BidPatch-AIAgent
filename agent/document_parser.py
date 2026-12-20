@@ -106,6 +106,30 @@ def parse_document(
     return blocks
 
 
+def _pdf_has_image(reader, contents, resources, active: set[int]) -> bool:
+    """Follow only painted XObjects, resolving resources within each Form."""
+    from pypdf.generic import ContentStream
+
+    if contents is None:
+        return False
+    objects = resources.get_object().get("/XObject") if resources else None
+    objects = objects.get_object() if objects else {}
+    for args, operator in contents.operations:
+        if operator == b"INLINE IMAGE":
+            return True
+        if operator != b"Do":
+            continue
+        if not args or args[0] not in objects:
+            return True  # The referenced content was not available for inspection.
+        target = objects[args[0]].get_object()
+        if target.get("/Subtype") != "/Form" or id(target) in active:
+            return True
+        if _pdf_has_image(reader, ContentStream(target, reader), target.get("/Resources", resources),
+                          active | {id(target)}):
+            return True
+    return False
+
+
 def _parse_pdf(content: BytesIO, require_text_on_content_pages: bool) -> list[DocumentBlock]:
     from pypdf import PdfReader
 
@@ -119,16 +143,7 @@ def _parse_pdf(content: BytesIO, require_text_on_content_pages: bool) -> list[Do
         page_contents = page.get_contents()
         if page_text:
             # Embedded scans can coexist with a machine-readable page number.
-            resources = page.get("/Resources")
-            objects = resources.get_object().get("/XObject") if resources else None
-            images = objects.get_object() if objects else {}
-            has_image = page_contents is not None and any(
-                operator == b"INLINE IMAGE" or (
-                    operator == b"Do" and args and args[0] in images
-                    and images[args[0]].get_object().get("/Subtype") == "/Image"
-                )
-                for args, operator in page_contents.operations
-            )
+            has_image = _pdf_has_image(reader, page_contents, page.get("/Resources"), set())
             blocks.append(DocumentBlock(locator=f"{number}쪽", text=page_text, has_unreadable_content=has_image))
         elif require_text_on_content_pages:
             if page_contents is not None and any(
@@ -291,7 +306,13 @@ def _parse_docx(content: BytesIO) -> list[DocumentBlock]:
                 if not boxes or box not in tags:
                     yield from skip_unreadable(tags)
                 else:
+                    # A text box does not make a neighbouring image readable.
+                    mixed = next(node.iterdescendants(*unsupported), None) is not None
+                    if mixed:
+                        yield from skip_unreadable(tags)
                     yield from boxes
+                    if mixed:
+                        yield from skip_unreadable(tags)
             elif tag in wrappers or in_shape:
                 yield from visible(node, tags, in_shape=in_shape)
             elif tag in content_tags or next(node.iterdescendants(*content_tags), None) is not None:

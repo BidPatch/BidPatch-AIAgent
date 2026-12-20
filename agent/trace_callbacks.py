@@ -15,6 +15,8 @@ from langchain_core.runnables import Runnable
 from . import tracing
 from .notice_loader import BID_DEADLINE_LOCATION
 from .trace_schema import BLOCK, ENUMS, KNOWN_MODELS
+from .validation import READ_POLICY, diagnostics
+from .validation_capture import capture_validation
 
 
 TOOLS = ENUMS["tool"]
@@ -41,15 +43,20 @@ def record(event: str, **fields) -> None:
 
 @contextmanager
 def validating(stage: str):
-    passed = False
+    failure = None
     try:
         yield
-        passed = True
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
+        passed = failure is None
         if stage == "repair":
             record("repair.checked", passed=passed)
         else:
-            record("validation.finished", stage=stage, passed=passed)
+            fields = diagnostics(failure) if failure is not None else {}
+            capture_validation(stage, failure)
+            record("validation.finished", stage=stage, passed=passed, **fields)
 
 
 def linked(path, block_id, block, repaired, checklist_item_id):
@@ -226,7 +233,8 @@ def invoke_analysis(agent, instructions, model_name, reader, *, duplicates=None,
             handler = trace.callbacks = TraceCallbacks(trace, model_name, checklist)
             documents = reader.documents.values()
             trace.emit(
-                "input.loaded", documentCount=len(documents), totalBlocks=sum(len(d.blocks) for d in documents),
+                "input.loaded", readPolicy=READ_POLICY, documentCount=len(documents),
+                totalBlocks=sum(len(d.blocks) for d in documents),
                 partialCount=sum(d.has_unreadable_content for d in documents),
                 duplicateCount=sum(map(len, duplicates.values())), checklistCount=len(handler.aliases),
             )

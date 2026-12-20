@@ -3,7 +3,8 @@
 import re
 from collections.abc import Iterable
 
-from .analysis import DocumentReader, Source
+from .analysis import DocumentBlock, DocumentReader, Source
+from .validation import NoticeCoverageError, ValidationIssue
 from .citations import contains_quote
 from .contracts import ChecklistItem, NoticeEvidence, SubmissionUnit
 
@@ -20,17 +21,13 @@ _JAVA_WHITESPACE = (
 )
 
 EvidenceText = dict[tuple[str, str | None, str], str]
-_VERSION = re.compile(r"(?<![A-Za-z])([A-Za-z]{2,})\)?[ \t]*(\d+\.\d+(?:\.\d+)*)")
-
-
-class NoticeCoverageError(ValueError):
-    """A link, explicit version or deadline conflicts with the supplied evidence."""
+VERSION_PATTERN = re.compile(r"(?<![A-Za-z])([A-Za-z]{2,})\)?[ \t]*(\d+\.\d+(?:\.\d+)*)")
 
 
 def conflicting_version(expected: str, cited: str) -> bool:
     """Compare a single explicit version on both sides. Leave absent or mixed labels to the model."""
-    left = set(_VERSION.findall(expected.casefold()))
-    right = set(_VERSION.findall(cited.casefold()))
+    left = set(VERSION_PATTERN.findall(expected.casefold()))
+    right = set(VERSION_PATTERN.findall(cited.casefold()))
     if len(left) != 1 or len(right) != 1:
         return False
     name, version = next(iter(left))
@@ -50,7 +47,7 @@ def validate_checklist_structure(
 
     linked_ids = [item.previousItemId for item in items if item.previousItemId is not None]
     if not set(linked_ids).issubset(previous_item_ids or set()) or len(linked_ids) != len(set(linked_ids)):
-        raise ValueError("이전 체크리스트 항목은 확인된 ID에 한 번만 연결할 수 있습니다.")
+        raise ValidationIssue("DUPLICATE_DISPOSITION", "이전 체크리스트 항목은 확인된 ID에 한 번만 연결할 수 있습니다.")
 
     if any(not item.title.strip() for item in items) or any(not unit.label.strip() for unit in units):
         raise ValueError("제출 요건과 제출 단위의 이름을 비워 둘 수 없습니다.")
@@ -63,7 +60,7 @@ def validate_checklist_structure(
     if any(item.dueAt is not None and item.dueAt.utcoffset() is None for item in items):
         raise ValueError("제출 기한에는 시간대가 필요합니다.")
     if any(not item.evidence for item in items) or any(not unit.evidence for unit in units):
-        raise ValueError("각 요건과 제출 단위에 공고 원문 근거가 필요합니다.")
+        raise ValidationIssue("EMPTY_EVIDENCE", "각 요건과 제출 단위에 공고 원문 근거가 필요합니다.")
     for item in items:
         expected = f"{item.title} {item.criteria or ''}"
         current = [ref.excerpt for ref in item.evidence if ref.noticeVersionId == current_version_id]
@@ -87,8 +84,63 @@ def read_notice_evidence(
     }
 
 
-def validate_notice_evidence(references: Iterable[NoticeEvidence], excerpts: EvidenceText) -> None:
+def read_notice_details(
+    reader: DocumentReader, versions: dict[Source, str], attachments: dict[str, str | None],
+) -> dict[tuple[str, str | None, str], DocumentBlock]:
+    return {
+        (versions[source], attachments[document_id], locator): block
+        for (source, document_id, locator), block in reader.read_details.items()
+    }
+
+
+def citation_key(ref: NoticeEvidence) -> tuple[str, str | None, str]:
+    return ref.noticeVersionId, ref.attachmentId, ref.location
+
+
+def validate_notice_evidence(
+    references: Iterable[NoticeEvidence], excerpts: EvidenceText,
+    details: dict[tuple[str, str | None, str], DocumentBlock] | None = None,
+) -> None:
     for ref in references:
-        original = excerpts.get((ref.noticeVersionId, ref.attachmentId, ref.location))
-        if not contains_quote(original, ref.excerpt):
-            raise ValueError("분석 결과에 실제 읽은 공고 원문과 일치하지 않는 근거가 있습니다.")
+        key = citation_key(ref)
+        original = excerpts.get(key)
+        if not contains_quote(original, ref.excerpt, details.get(key) if details else None):
+            raise ValidationIssue("QUOTE_MISMATCH", "분석 결과에 실제 읽은 공고 원문과 일치하지 않는 근거가 있습니다.")
+
+
+_NUMBER = re.compile(r"\d+(?:[.,:．，：]\d+)*")
+
+
+def _numbers(texts: Iterable[str | None]) -> set[str]:
+    return {number for text in texts if text for number in _NUMBER.findall(text)}
+
+
+def require_intact_evidence(
+    groups: Iterable[ChecklistItem | SubmissionUnit],
+    details: dict[tuple[str, str | None, str], DocumentBlock],
+) -> None:
+    """A partial file can still contain intact paragraphs. Only inspect cited spans."""
+    for group in groups:
+        damaged, intact = [], []
+        for ref in group.evidence:
+            block = details.get(citation_key(ref))
+            target = damaged if block is not None and block.has_inline_gap else intact
+            target.append(ref.excerpt)
+        if not damaged:
+            continue
+        # An unrelated intact heading cannot substantiate a quantity or version
+        # copied exclusively from a broken span. Time bindings are checked separately.
+        claims = [group.applicability]
+        if isinstance(group, ChecklistItem):
+            claims.extend([group.title, group.criteria, group.submissionMethod, *group.requiredDocuments])
+        else:
+            claims.append(group.label)
+        if not intact or (_numbers(claims) & _numbers(damaged)) - _numbers(intact):
+            raise ValidationIssue("INLINE_GAP", "판독이 끊긴 부분 이외에 온전한 공고 근거가 필요합니다.",
+                                  position=getattr(group, "position", None))
+
+
+def intact_excerpts(
+    excerpts: EvidenceText, details: dict[tuple[str, str | None, str], DocumentBlock]
+) -> EvidenceText:
+    return {key: text for key, text in excerpts.items() if not details[key].has_inline_gap}
