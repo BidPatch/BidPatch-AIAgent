@@ -115,13 +115,25 @@ class Cp9Tests(unittest.TestCase):
             case = {"caseId": f"C{i:02d}", "springAttemptId": str(90 + i), "executionMode": "real",
                     "analysisId": analysis_id, "idempotencyKey": key, **request}
             result = {k: v for k, v in request.items() if k != "type"}
+            if i == 1:
+                result["checklistItems"] = [{"evidence": [{"noticeVersionId": "101", "excerpt": "original"}]}]
+            if i == 3:
+                result.update(changes=[dict(kind="UPDATED", category="REQUIREMENT",
+                                            previousItemIds=["51"], newItemPositions=[1])],
+                              checklistItems=[{"position": 1, "previousItemId": "51",
+                                               "evidence": [{"noticeVersionId": "102", "excerpt": "updated"}]}])
             if "reviewId" in request:
                 case.update(triggerSource="AUTO_REVISION" if i == 4 else "MANUAL",
                             noticeVersionId="101" if i == 2 else "102", documentId="302" if i == 5 else "301")
                 result["items"] = [{"status": "NEEDS_UPDATE" if i == 4 else "SATISFIED",
+                                    "checklistItemId": "51" if i == 2 else "52",
                                     "documentEvidence": [{"documentId": case["documentId"]}],
-                                    "noticeEvidence": [{"noticeVersionId": version}]}
-                                   for version in ("101", case["noticeVersionId"])]
+                                    "noticeEvidence": [{"noticeVersionId": case["noticeVersionId"],
+                                                        "excerpt": "original" if i == 2 else "updated"}]},
+                                   {"status": "NEEDS_UPDATE" if i == 4 else "SATISFIED",
+                                    "checklistItemId": "other",
+                                    "documentEvidence": [{"documentId": case["documentId"]}],
+                                    "noticeEvidence": [{"noticeVersionId": "101"}]}]
             db.succeed(analysis_id, result)
             cases.append(case)
         cp9.write_json(private / "agent/source.json", {"runId": run_id, "commit": "a" * 40})
@@ -189,10 +201,17 @@ class Cp9Tests(unittest.TestCase):
             cp9.index(root)
         self.assertFalse((root / "execution-records").exists())
 
+    def test_job_links_do_not_depend_on_sqlite_row_order(self):
+        _, private, cases, _ = self.real_fixture()
+        path = private / "agent/jobs.sqlite3"
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("UPDATE analysis_jobs SET rowid = -rowid")
+        cp9.verify_jobs(path, cases)
+
     def test_real_index_rejects_changed_or_extra_jobs_before_export(self):
         root, _, cases, db = self.real_fixture()
         review = db.get(cases[3]["analysisId"])["result"]
-        review["items"][-1]["status"] = "SATISFIED"
+        review["items"][0]["status"] = "SATISFIED"
         with closing(sqlite3.connect(db.path)) as conn, patch.object(cp9, "bundle") as export:
             for column, replacement in (
                 ("status", "FAILED"), ("analysis_type", "REVISION"),
@@ -215,3 +234,26 @@ class Cp9Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "분석 건수"):
                 cp9.index(root)
             export.assert_not_called()
+
+    def test_replacement_must_resolve_the_original_target(self):
+        case = dict(caseId="C05", triggerSource="MANUAL", documentId="D", noticeVersionId="2")
+        items = [dict(checklistItemId=key, status=status, documentEvidence=[{"documentId": "D"}],
+                      noticeEvidence=[{"noticeVersionId": "2"}])
+                 for key, status in [("target", "NEEDS_UPDATE"), ("other", "SATISFIED")]]
+        for subset in (items, items[:1]):
+            with self.assertRaises(ValueError):
+                cp9.verify_review(case, subset, "1")
+            with self.assertRaises(ValueError):
+                cp9.verify_review(case, subset, "1", target_item_id="target")
+        items[0]["status"] = "SATISFIED"
+        cp9.verify_review(case, items, "1", target_item_id="target")
+
+    def test_same_status_but_swapped_id_or_source_breaks_transition(self):
+        _, _, cases, db = self.real_fixture()
+        results = {case["caseId"]: db.get(case["analysisId"])["result"] for case in cases}
+        cp9._verify_transition(cases, results, "101")
+        current = results["C05"]["items"][0]
+        for change in ({"checklistItemId": "another"},
+                       {"noticeEvidence": [{"noticeVersionId": "102", "excerpt": "rewritten"}]}):
+            with self.subTest(change=change), patch.dict(current, change), self.assertRaises(ValueError):
+                cp9._verify_transition(cases, results, "101")

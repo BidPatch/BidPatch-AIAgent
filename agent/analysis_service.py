@@ -22,11 +22,13 @@ from .database_input import DatabaseInputError, configured_mysql_source
 from .evidence import analysis_id as evidence_analysis_id
 from .initial_checklist import analyze_initial_checklist
 from .notice_loader import NoticeInputError, load_initial_checklist_documents, load_revision_documents
-from .notice_result_validation import NoticeCoverageError
 from .review import analyze_document_review
 from .review_loader import ReviewInputError, load_review_input
 from .revision import RevisionInputError, analyze_revision, analyze_revision_documents
-from .tracing import current_trace, observe
+from .trace_callbacks import record, validating
+from .tracing import current_trace
+from .validation import NoticeCoverageError, ValidationIssue, diagnostics, public_detail
+from .validation_capture import capture_job, capture_response
 
 
 AnalysisRunner = Callable[[AnalysisJobRequest], AnalysisJobResult]
@@ -110,14 +112,16 @@ def execute_job(
 ) -> dict[str, Any] | AnalysisFailure:
     """Compute one outcome. The worker alone decides whether and when to persist it."""
     def log_failure(category: str, exc: Exception, *, level: int = logging.WARNING) -> None:
-        observe("analysis.failed", category=category)
+        fields = diagnostics(exc)
+        record("analysis.failed", category=category, **fields)
         # Invalid payloads and SDK/validation errors can contain source text or credentials.
         kind = payload.get("type") if isinstance(payload, dict) else None
         if not isinstance(kind, str) or kind not in RESULT_MODELS:
             kind = "UNKNOWN"
         logger.log(
-            level, "analysis_failed analysis_id=%s type=%s category=%s exception=%s",
+            level, "analysis_failed analysis_id=%s type=%s category=%s exception=%s%s",
             analysis_id, kind, category, type(exc).__name__,
+            "".join(f" {key}={value}" for key, value in fields.items()),
         )
 
     token = evidence_analysis_id.set(analysis_id)
@@ -132,19 +136,21 @@ def execute_job(
             if run_job is not run_local_analysis or source not in {"mysql", "manifest", "fixture"}:
                 source = "unknown"
             trace.emit("input.selected", sourceMode=source, executionMode=trace.mode)
-        result = RESULT_MODELS[request.type].model_validate(run_job(request))
-        output = result.model_dump(mode="json")
-        for field, value in payload.items():
-            if field != "type" and output[field] != value:
-                raise ValueError(f"Analysis result does not match input field {field}.")
-        observe("validation.finished", stage="response", passed=True)
-        return output
+        with capture_job(analysis_id, request):
+            raw = run_job(request)
+            with validating("response"):
+                result = RESULT_MODELS[request.type].model_validate(raw)
+                output = result.model_dump(mode="json")
+                if any(output[k] != v for k, v in payload.items() if k != "type"):
+                    raise ValidationIssue("SOURCE_MISMATCH", "분석 결과의 ID가 요청과 일치하지 않습니다.")
+                capture_response(output)
+                return output
     except AnalysisJobError as exc:
         log_failure("job_input", exc)
         return exc.failure
     except NoticeCoverageError as exc:
         log_failure("notice_coverage", exc)
-        return AnalysisFailure(code="ANALYSIS_FAILED", detail=f"공고 요건 재검토가 필요합니다. {exc}", retryable=False)
+        return AnalysisFailure(code="ANALYSIS_FAILED", detail=public_detail(exc), retryable=False)
     except (APIConnectionError, RateLimitError, InternalServerError) as exc:
         log_failure("model_unavailable", exc)
         return AnalysisFailure(code="MODEL_UNAVAILABLE", detail="모델 API 호출에 일시적으로 실패했습니다.", retryable=True)

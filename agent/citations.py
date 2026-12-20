@@ -1,7 +1,11 @@
 """Match quotations to their positions in a source block, allowing whitespace changes."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .analysis import DocumentBlock
 
 
 # No boundary between digits, or on either side of a separator within a
@@ -22,9 +26,36 @@ def _spans(text: str, excerpt: str) -> Iterator[tuple[int, int]]:
         start = text.find(quote, start + 1)
 
 
-def contains_quote(source: str | None, excerpt: str) -> bool:
-    """Require at least one occurrence that does not cut through a number."""
-    return source is not None and next(_spans(" ".join(source.split()), excerpt), None) is not None
+def number_boundary(text: str, offset: int) -> bool:
+    return _INSIDE_NUMBER.match(text, offset) is None
+
+
+def contains_quote(source: str | None, excerpt: str, block: "DocumentBlock | None" = None) -> bool:
+    """Only the delivered slice is quotable, but its edges belong to the original."""
+    if source is None or (block is not None and source != block.text):
+        return False
+    text = " ".join(source.split())
+    if block is None or (block.start_offset == 0 and block.end_offset == len(block.original_text)):
+        return next(_spans(text, excerpt), None) is not None
+    # A separator at the very edge of the slice may be part of a number.
+    # Include the two-character lookaround on either side, never in the search.
+    left = block.start_offset + len(source) - len(source.lstrip())
+    right = block.start_offset + len(source.rstrip())
+    before = block.original_text[max(0, left - 2):left]
+    context = before + text + block.original_text[right:right + 2]
+    return any(number_boundary(context, len(before) + start) and number_boundary(context, len(before) + end)
+               for start, end in _spans(text, excerpt))
+
+
+def remap_previous_location(
+    blocks: Iterable["DocumentBlock"], location: str, excerpt: str,
+) -> str | None:
+    """For known older HWP data only, scoped by caller to one verified original."""
+    candidates = [b for b in blocks if (b.previous_locator or b.locator) == location]
+    if len(candidates) != 1:
+        return None
+    block, = candidates
+    return block.locator if contains_quote(block.text, excerpt, block) else None
 
 
 def quotes_overlap(source: str, left: str, right: str) -> bool:

@@ -160,31 +160,70 @@ def positive_id(value):
     return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None and int(value) < 2**63
 
 
-def verify_review(case, items, v1):
-    # Unchanged items may carry V1 evidence into V2. The tested finding must
-    # cite the review's own version and the submitted document together.
+def verify_review(case, items, v1, *, target_item_id=None):
+    """Check one identified objective; another item's success is never a substitute."""
+    label = case["caseId"]
     version = case["noticeVersionId"]
-    status = "NEEDS_UPDATE" if case["triggerSource"] == "AUTO_REVISION" else "SATISFIED"
+    expected = "NEEDS_UPDATE" if case["triggerSource"] == "AUTO_REVISION" else "SATISFIED"
+    ids = [item.get("checklistItemId") for item in items]
+    require(all(ids) and len(ids) == len(set(ids)), f"{label} 검토 요건 ID 누락 또는 중복")
+    if target_item_id is None:
+        require(len(ids) == 1, f"{label} 검토 대상 요건을 하나로 확인할 수 없습니다.")
+        target_item_id = ids[0]
     matched = False
     for item in items:
         documents = {ref["documentId"] for ref in item["documentEvidence"]}
         versions = {ref["noticeVersionId"] for ref in item["noticeEvidence"]}
-        require(documents <= {case["documentId"]} and versions <= {v1, version},
-                f"{case['caseId']} 검토 근거 불일치")
-        if item["status"] == status and documents and version in versions:
-            matched = True
-    require(matched, f"{case['caseId']} 검토 판정 근거 누락")
+        require(documents <= {case["documentId"]} and versions <= {v1, version}, f"{label} 검토 근거 불일치")
+        if item["checklistItemId"] == target_item_id:
+            matched = item["status"] == expected and bool(documents) and version in versions
+    require(matched, f"{label} 검토 대상의 판정 또는 근거 불일치")
+
+
+def _verify_transition(cases, results, v1):
+    """Spring assigns item IDs after each checklist. Pin the new ID by its exact saved evidence."""
+    revision = results["C03"]
+    edges = {(old, pos) for change in revision.get("changes", [])
+             if change["kind"] == "UPDATED" and change["category"] == "REQUIREMENT"
+             and len(change["previousItemIds"]) == len(change["newItemPositions"]) == 1
+             for old in change["previousItemIds"] for pos in change["newItemPositions"]}
+    require(len(edges) == 1, "C03 변경된 검토 대상 요건을 하나로 특정할 수 없습니다.")
+    old_id, position = edges.pop()
+    revised = [item for item in revision.get("checklistItems", [])
+               if item["position"] == position and item["previousItemId"] == old_id]
+    require(len(revised) == 1, "C03 이전 요건과 새 위치 연결 불일치")
+    manual = results["C02"].get("items", [])
+    verify_review(cases[1], manual, v1, target_item_id=old_id)
+    before = next(item["noticeEvidence"] for item in manual if item["checklistItemId"] == old_id)
+    require(sum(item["evidence"] == before for item in results["C01"].get("checklistItems", [])) == 1,
+            "C01 기준과 첫 검토의 요건 근거 불일치")
+    target = revised[0]["evidence"]
+    require(sum(item["evidence"] == target for item in revision["checklistItems"]) == 1,
+            "C03 중복 근거로 검토 대상을 구별할 수 없습니다.")
+    auto = results["C04"].get("items", [])
+    matches = [item["checklistItemId"] for item in auto if item.get("noticeEvidence") == target]
+    require(len(matches) == 1, "C04 자동 검토 대상과 정정 근거 불일치")
+    new_id = matches[0]
+    for case in cases[3:]:
+        findings = results[case["caseId"]].get("items", [])
+        verify_review(case, findings, v1, target_item_id=new_id)
+        require(any(item["checklistItemId"] == new_id and item["noticeEvidence"] == target for item in findings),
+                "C04와 C05의 검토 대상 또는 기준 근거가 다릅니다.")
 
 
 def verify_jobs(db: Path, cases: list):
-    """The isolated flow submits serially. Match every row, including any unselected jobs."""
+    """Check Spring's sequence and match every Agent job by ID, independent of SQLite storage order."""
+    require([case.get("caseId") for case in cases] == list(REAL_TYPES), "분석 연결 순서 불일치")
     attempts = [case.get("springAttemptId") for case in cases]
     require(all(map(positive_id, attempts)) and all(int(a) < int(b) for a, b in zip(attempts, attempts[1:])),
             "Spring 분석 시도 연결이 누락되거나 순서가 다릅니다.")
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         jobs = conn.execute("SELECT id,idempotency_key,analysis_type,request_json,status,result_json,failure_json "
-                            "FROM analysis_jobs ORDER BY rowid").fetchall()
+                            "FROM analysis_jobs").fetchall()
     require(len(jobs) == len(REAL_TYPES), "Agent 분석 건수 불일치")
+    by_id = {job[0]: job for job in jobs}
+    require(len(by_id) == len(jobs) and set(by_id) == {case.get("analysisId") for case in cases},
+            "Agent 분석 연결 누락 또는 중복")
     initial, manual, revision, automatic, replacement = cases
     v1, v2 = initial.get("noticeVersionId"), revision.get("toVersionId")
     require(v1 == manual.get("noticeVersionId") == revision.get("fromVersionId") and v1 != v2
@@ -196,10 +235,11 @@ def verify_jobs(db: Path, cases: list):
             and all(positive_id(case.get("documentId")) for case in reviews)
             and manual["documentId"] == automatic["documentId"] != replacement["documentId"],
             "검토 요청 또는 교체 서류 연결 불일치")
-    for case, job in zip(cases, jobs):
+    results = {}
+    for case in cases:
         label = case["caseId"]
-        analysis_id, key, kind, request, status, result, failure = job
-        require(analysis_id == case.get("analysisId") and case.get("executionMode") == "real"
+        _, key, kind, request, status, result, failure = by_id[case["analysisId"]]
+        require(case.get("executionMode") == "real"
                 and kind == case.get("type") == REAL_TYPES[label] and key == case.get("idempotencyKey")
                 and status == "SUCCEEDED" and result and failure is None, f"{label} 분석 연결 불일치")
         ids = {field: case.get(field) for field in REQUEST_IDS[kind]}
@@ -207,8 +247,8 @@ def verify_jobs(db: Path, cases: list):
         require(all(map(positive_id, ids.values())) and json.loads(request) == {"type": kind, **ids}
                 and isinstance(result, dict) and all(result.get(k) == v for k, v in ids.items()),
                 f"{label} 분석 대상 불일치")
-        if kind == "DOCUMENT_REVIEW":
-            verify_review(case, result.get("items", []), v1)
+        results[label] = result
+    _verify_transition(cases, results, v1)
 
 
 def build_index(root: Path, records: Path, summary: dict, events: list):

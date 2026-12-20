@@ -1,5 +1,6 @@
 """Exercise HWP 5.0 (OLE2) parsing, ViewText decryption, and HWP/HWPX mismatch handling."""
 
+import json
 import struct
 import unittest
 import zlib
@@ -212,6 +213,43 @@ def build_hwp(
 
 
 class HwpExtractionTests(unittest.TestCase):
+    def test_supplementary_bullets_survive_extraction_and_json(self):
+        # These private-use characters occur in the R26BK01767164 HWP.
+        title = "\U000f03da 제안요청서 • \uf06d"
+        cell = "\U000f012b 제출 요건"
+        table = _table_ctrl(1, [[_para(2, _para_text(cell, _inline_ctrl(9), "필수"))]])
+        section = _para(0, _para_text(title, _ext_ctrl(11, "tbl "), "별첨\U000f0099"), [table])
+        blocks = parse_document(build_hwp([section]), "제안요청서.hwp")
+        self.assertEqual([json.loads(block.model_dump_json()) for block in blocks], [
+            {"locator": "본문 문단 1", "text": title},
+            {"locator": "표 1 1행", "text": cell + "\t필수"},
+            {"locator": "본문 문단 2", "text": "별첨\U000f0099"},
+        ])
+        self.assertFalse(any(block.has_unreadable_content for block in blocks))
+
+    def test_unpaired_surrogates_preserve_controls_and_separate_evidence(self):
+        high, low = struct.pack("<H", 0xDB80), struct.pack("<H", 0xDFDA)
+        table = _table_ctrl(1, [[_para(2, _para_text("자격 요건"))]])
+        section = _para(0, _para_text("실적 1", high, _ext_ctrl(11, "tbl "), low, "2건"), [table])
+        section += _para(0, _para_text("배점 1", high, "0점", low, "\U0001f539 필수"))
+        blocks = parse_document(build_hwp([section]), "제안요청서.hwp")
+        self.assertEqual([block.text for block in blocks], [
+            "실적 1", "자격 요건", "2건", "배점 1", "0점", "\U0001f539 필수",
+        ])
+        self.assertEqual([block.has_inline_gap for block in blocks], [True, False, True, True, True, True])
+
+    def test_surrogate_only_paragraph_cannot_count_as_readable_text(self):
+        damaged = _para(0, struct.pack("<H", 0xD800))
+        with self.assertRaises(DocumentParseError) as err:
+            parse_document(build_hwp([damaged]), "손상.hwp")
+        self.assertEqual(err.exception.code, "DOCUMENT_TEXT_UNAVAILABLE")
+
+        section = damaged + _para(0, _para_text("제출 서류"))
+        (block,) = parse_document(build_hwp([section]), "부분손상.hwp")
+        self.assertEqual(block.text, "제출 서류")
+        self.assertTrue(block.has_unreadable_content)
+        self.assertFalse(block.has_inline_gap)
+
     def test_paragraphs_tables_nested_tables_and_deadlines(self):
         nested_table = _table_ctrl(3, [[_para(4, _para_text("실적 2건"))]])
         table = _table_ctrl(

@@ -95,6 +95,10 @@ def run(root: Path, *, live: bool = False, first_only: bool = False, resume: boo
         "BIDPATCH_DOCUMENT_ROOT": str(root),
         "OPENAI_API_KEY": os.environ["OPENAI_API_KEY"] if live else "offline",
     }
+    if not live:
+        for name in ("BIDPATCH_VALIDATION_CAPTURE", "BIDPATCH_VALIDATION_RUN_ID", "BIDPATCH_PAGE_BLOCKS"):
+            if name in os.environ:
+                settings[name] = os.environ[name]
     if live and os.environ.get("BIDPATCH_MODEL"):
         settings["BIDPATCH_MODEL"] = os.environ["BIDPATCH_MODEL"]
     token = secrets.token_urlsafe()

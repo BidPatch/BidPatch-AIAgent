@@ -71,8 +71,12 @@ def _usage(data: dict) -> dict:
     return usage
 
 
-def _fields(data: dict) -> dict:
-    return {k: v for k, v in clean_data(data).items() if k not in TOKENS}
+def _fields(data: dict, event: str = "") -> dict:
+    allowed = clean_data(data)
+    if event in {"validation.finished", "analysis.failed"}:
+        return {key: allowed[key] for key in ("stage", "passed", "category", "reasonCode", "item", "position", "index")
+                if key in allowed}
+    return {k: v for k, v in allowed.items() if k not in TOKENS}
 
 
 def _timestamp(event: dict) -> datetime:
@@ -165,10 +169,10 @@ def _project_case(case: dict, target: dict) -> list[dict]:
             if family == "model" and details.get("model") not in {None, "unknown"}:
                 run["extra"]["metadata"].update(ls_model_name=details["model"], ls_provider="openai")
         elif name in STAGES:
-            add(name, "chain", event, event, {}, _fields(data), failed=data.get("passed") is False)
+            add(name, "chain", event, event, {}, _fields(data, name), failed=data.get("passed") is False)
         elif name in {"evidence.linked", "evidence.invalid", "decision.adjusted", "decision.reviewed", "analysis.failed",
                       "decision.changed", "decision.carried", "document.coverage", "input.selected", "storage.retry", "job.finalized"}:
-            observations.append({"seq": seq, "event": name, **_fields(data)})
+            observations.append({"seq": seq, "event": name, **_fields(data, name)})
         elif name == "calculation.closed":
             add("storage", "chain", event, events[-1], {}, {"status": status})
     if pending:

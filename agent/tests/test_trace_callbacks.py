@@ -103,7 +103,7 @@ class TraceCallbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.analyze(self.trace, reject=True)
         self.assertEqual(self.data("repair.checked"), [{"passed": False}])
-        self.assertEqual(self.data("validation.finished")[-1], {"stage": "result", "passed": False})
+        self.assertEqual(self.data("validation.finished")[-1], {"stage": "result", "passed": False, "reasonCode": "EMPTY_EVIDENCE"})
         self.assertEqual(len(self.data("model.started")), 4)
 
     def test_parallel_tool_order_and_error_payloads(self):

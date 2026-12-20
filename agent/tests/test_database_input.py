@@ -112,13 +112,17 @@ class DatabaseInputTests(unittest.TestCase):
         self._write_docx("uploads/newer", "다른 검토에 속하는 새 서류")
 
         self.db.executemany("INSERT INTO ai_notice_versions_v1 VALUES (?, ?, ?, ?, ?, ?, NULL)", [
-            (101, "R26BK00000001", 1, "001", "originals/notice-v1", "https://example.test/notice/1"),
-            (102, "R26BK00000001", 2, None, "originals/notice-v2", "https://example.test/notice/2"),
+            (100, "R26BK00000001", 1, "000", "originals/notice-v0", "https://example.test/notice/0"),
+            (101, "R26BK00000001", 2, "001", "originals/notice-v1", "https://example.test/notice/1"),
+            (102, "R26BK00000001", 3, None, "originals/notice-v2", "https://example.test/notice/2"),
         ])
         self.db.execute("INSERT INTO ai_notice_attachments_v1 VALUES (?, ?, ?, ?, ?, ?)",
                         (102, 202, "정정 제안요청서.docx", "originals/attachment-202", attachment_hash, None))
-        self.db.executemany("INSERT INTO ai_checklists_v1 VALUES (?, ?, ?)", [(11, 101, "READY"), (12, 102, "READY")])
+        self.db.executemany("INSERT INTO ai_checklists_v1 VALUES (?, ?, ?)", [
+            (10, 100, "READY"), (11, 101, "READY"), (12, 102, "READY"),
+        ])
         self.db.executemany("INSERT INTO ai_checklist_items_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            self._checklist_item(10, 401, 1, 100, 201, "이전 버전에서 승계된 근거"),
             self._checklist_item(11, 502, 2, 101, None, "PDF 원문"),
             self._checklist_item(11, 501, 1, 100, 201, "이전 버전에서 승계된 근거", 401),
             self._checklist_item(12, 503, 1, 102, 202, "현재 버전 문서", 501),
@@ -221,7 +225,7 @@ class DatabaseInputTests(unittest.TestCase):
         self.db.execute("UPDATE ai_checklists_v1 SET status = 'QUEUED' WHERE checklist_id = 11")
         self.assertIsNone(self.source.load_revision(request).previousChecklist)
 
-        self.db.execute("UPDATE ai_notice_versions_v1 SET version_number = 3 WHERE notice_version_id = 102")
+        self.db.execute("UPDATE ai_notice_versions_v1 SET version_number = 4 WHERE notice_version_id = 102")
         with self.assertRaises((DatabaseInputError, NoticeInputError)) as error:
             self.source.load_revision(request)
         self.assertEqual(error.exception.code, "NON_CONSECUTIVE_NOTICE_VERSIONS")
@@ -237,7 +241,42 @@ class DatabaseInputTests(unittest.TestCase):
         self.assertEqual(result.checklist.noticeVersionId, "101")
         self.assertEqual([doc.document_id for doc in result.documents], ["301"])
         self.assertEqual(result.documents[0].blocks[0].text, "검토 예약 시 고정한 원본")
+        self.assertEqual(sum("ai_checklist_items_v1" in sql and params == (10,)
+                             for sql, params in self.queries), 1)
+
+    def test_current_version_review_does_not_fetch_history(self):
+        self.source.load_review(DocumentReviewRequest(type="DOCUMENT_REVIEW", reviewId="801"))
         self.assertFalse(any("ai_notice_versions_v1" in sql for sql, _ in self.queries))
+
+    def test_older_evidence_must_be_owned_by_the_linked_ready_item(self):
+        request = DocumentReviewRequest(type="DOCUMENT_REVIEW", reviewId="801")
+        ref = {"noticeVersionId": 100, "attachmentId": 201, "location": "2쪽", "excerpt": "이전 버전에서 승계된 근거"}
+
+        def load(owner, **updates):
+            self.db.execute("UPDATE ai_checklist_items_v1 SET previous_item_id=?, evidence=? WHERE checklist_id=12",
+                            (owner, json.dumps([{**ref, **updates}])))
+            return self.source.load_review(request)
+
+        self.assertEqual(load(501).checklist.items[0].evidence[0].noticeVersionId, "100")
+        for owner, change in [(502, {}), (401, {}), (None, {}), (501, {"noticeVersionId": 999}),
+                              (501, {"location": "3쪽"}), (501, {"excerpt": "승계된 근거"}),
+                              (501, {"attachmentId": None})]:
+            with self.subTest(owner=owner, change=change), self.assertRaises(ReviewInputError):
+                load(owner, **change)
+        self.db.execute("UPDATE ai_checklists_v1 SET status='FAILED' WHERE checklist_id=11")
+        with self.assertRaises(ReviewInputError):
+            load(501)
+
+    def test_direct_predecessor_owner_cannot_be_replaced_with_another_valid_id(self):
+        request = DocumentReviewRequest(type="DOCUMENT_REVIEW", reviewId="801")
+        sharing = json.dumps([{"noticeVersionId": 101, "attachmentId": None, "location": "2쪽",
+                               "excerpt": "Submission deadline"}])
+        self.db.execute("UPDATE ai_checklist_items_v1 SET evidence=? WHERE checklist_item_id IN (502, 503)",
+                        (sharing,))
+        with self.assertRaises(ReviewInputError):
+            self.source.load_review(request)
+        self.db.execute("UPDATE ai_checklist_items_v1 SET evidence=? WHERE checklist_item_id=501", (sharing,))
+        self.assertEqual(self.source.load_review(request).checklist.items[0].previousItemId, "501")
 
     def test_partial_revision_without_ready_checklist_can_feed_a_pinned_review(self):
         original = "KWCAG 2.2를 준수하고 하자보수는 1년 무상으로 한다."
@@ -328,21 +367,26 @@ class DatabaseInputTests(unittest.TestCase):
 
     def test_unlinked_history_requires_the_exact_predecessor_and_its_attachment(self):
         request = DocumentReviewRequest(type="DOCUMENT_REVIEW", reviewId="801")
-        self.db.execute("INSERT INTO ai_notice_attachments_v1 VALUES (101, 201, '구 첨부', 'old', NULL, NULL)")
+        self._write_docx("old", "확인한 원문")
+        self.db.execute("INSERT INTO ai_notice_attachments_v1 VALUES (101, 211, '구 첨부', 'old', NULL, NULL)")
         self.db.execute("INSERT INTO ai_notice_versions_v1 VALUES (103, '다른 공고', 1, NULL, 'other', NULL, NULL)")
 
-        def load(version, attachment):
-            refs = [{"noticeVersionId": v, "attachmentId": a, "location": "2쪽", "excerpt": "원문"}
+        def load(version, attachment, location="본문 문단 1", excerpt="원문"):
+            refs = [{"noticeVersionId": v, "attachmentId": a, "location": location, "excerpt": excerpt}
                     for v, a in [(102, 202), (version, attachment)]]
             self.db.execute("UPDATE ai_checklist_items_v1 SET previous_item_id=NULL, evidence=? WHERE checklist_id=12",
                             (json.dumps(refs),))
             return self.source.load_review(request)
 
-        self.assertEqual(load(101, 201).checklist.items[0].evidence[1].attachmentId, "201")
-        for version, attachment in [(101, 202), (103, None), (100, 201)]:
+        self.assertEqual(load(101, 211).checklist.items[0].evidence[1].attachmentId, "211")
+        for version, attachment in [(101, 202), (103, None), (100, 211)]:
             with self.subTest(version=version, attachment=attachment), self.assertRaises(ReviewInputError):
                 load(version, attachment)
-        self.db.execute("UPDATE ai_notice_versions_v1 SET version_number=3 WHERE notice_version_id=102")
+        with self.assertRaises(ReviewInputError):
+            load(101, 211, location="2쪽")
+        with self.assertRaises(ReviewInputError):
+            load(101, 211, excerpt="위조 인용")
+        self.db.execute("UPDATE ai_notice_versions_v1 SET version_number=4 WHERE notice_version_id=102")
         with self.assertRaises(ReviewInputError):
             load(101, None)
 

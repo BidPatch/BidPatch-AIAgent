@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime
 
 from .contracts import RESULT_MODELS
+from .validation import READ_POLICY, REASON_CODES, requires_full_read
 
 JOB_ID = re.compile(r"ana_[a-f0-9]{32}")
 KNOWN_MODELS = frozenset({
@@ -55,11 +56,8 @@ ENUMS = {
     "final": STATUSES, "proposed": STATUSES,
     "kind": {"ADDED", "UPDATED", "REMOVED"},
     "code": ERRORS,
-    "reasonCode": set("""
-        PARTIAL_DOCUMENT INLINE_GAP EVIDENCE_CONFLICT EMPTY_EVIDENCE UNKNOWN_BLOCK WRONG_SOURCE
-        STORED_QUOTE_CHANGED QUOTE_MISMATCH DUPLICATE_QUOTE CONTEXT_LIMIT INVALID_RESPONSE
-        TARGET_MISMATCH OUTSIDE_CANDIDATES
-    """.split()),
+    "reasonCode": REASON_CODES,
+    "readPolicy": {READ_POLICY},
 }
 PATTERNS = {"blockId": BLOCK, "document": re.compile(r"D\d+"), "item": ITEM, "path": PATH}
 
@@ -148,7 +146,17 @@ def _reads_match(events, coverage, result, loaded):
             if key not in by_doc or not page.get("blocks"):
                 return False
             by_doc[key].update(page["blocks"])
-    require_all = not review or any(i["status"] in {"MISSING", "NEEDS_UPDATE"} for i in result["items"])
+    require_all = True
+    if review:
+        statuses = [item["status"] for item in result["items"]]
+        if loaded.get("readPolicy") == READ_POLICY:
+            statuses.extend(e["data"].get("proposed") for e in events if e["event"] == "decision.adjusted")
+            require_all = requires_full_read(statuses)
+        elif "readPolicy" not in loaded:
+            # v1 allowed a positive decision after reading only its cited evidence.
+            require_all = any(status in {"MISSING", "NEEDS_UPDATE"} for status in statuses)
+        else:
+            return False
     for d in coverage:
         blocks = by_doc[d["document"]]
         total = d.get("totalBlocks", 0)
@@ -223,6 +231,8 @@ def summarize(job, events, *, damaged=False):
         "schemaVersion": 1, "analysisId": job["analysisId"], "type": job["type"],
         "jobStatus": job["status"], **failure_fields(job.get("failure")),
         "traceStatus": ("PARTIAL" if missing else "COMPLETE") if events else "UNAVAILABLE",
+        # The public trace proves paths and delivered IDs only. Exact quotes need the private replay.
+        "citationTextStatus": "UNVERIFIED",
         "sourceMode": source.get("sourceMode", "unknown"),
         "executionMode": source.get("executionMode", "unknown"),
         "eventCount": len(events), "models": model, "tools": tool,

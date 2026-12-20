@@ -181,7 +181,9 @@ def _load_version(
             local = version.bid_deadline_at.astimezone(SEOUL_TIME)
             value = local.strftime("%Y-%m-%d %H:%M:%S" if local.second else "%Y-%m-%d %H:%M")
             blocks.append(DocumentBlock(locator=BID_DEADLINE_LOCATION, text=f"입찰 마감일시 {value} (한국시간)"))
-        documents.append(Document(document_id=document_id, name=file_name, source_url=file.source_url, blocks=blocks))
+        documents.append(Document(
+            document_id=document_id, name=file_name, source_url=file.source_url, blocks=blocks,
+        ).pin_source(file.storage_key, originals.digest(file)))
     snapshot = Snapshot(notice_number=version.notice_number, revision=version.official_revision, documents=documents)
     return snapshot, attachment_ids, duplicates
 
