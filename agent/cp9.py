@@ -18,6 +18,13 @@ REAL_TYPES = {"C01": "INITIAL_CHECKLIST", "C02": "DOCUMENT_REVIEW", "C03": "REVI
               "C04": "DOCUMENT_REVIEW", "C05": "DOCUMENT_REVIEW"}
 REQUEST_IDS = {"INITIAL_CHECKLIST": ("noticeVersionId",), "REVISION": ("fromVersionId", "toVersionId"),
                "DOCUMENT_REVIEW": ("reviewId",)}
+S08_LEGACY = ("APPROVE", "REJECT", "CANCEL", "CONFLICT")
+S08_AUTO = {
+    "AUTO_SENT": {"approvalRequests": 0, "m2": 1, "senderCalls": 1, "status": "SENT"},
+    "OPT_OUT": {"senderCalls": 0, "reason": "NOTIFICATIONS_DISABLED"},
+    "STALE_REVIEW": {"senderCalls": 0, "reason": "REVIEW_NO_LONGER_APPLICABLE"},
+    "DEDUPLICATED": {"notifications": 1, "m2": 1, "senderCalls": 1},
+}
 
 
 def read(path: Path):
@@ -116,30 +123,58 @@ def serve(port: int, directory: Path):
     uvicorn.run(app, host="127.0.0.1", port=port, access_log=False, log_level="warning")
 
 
+def spring_version(summary):
+    # Legacy Spring emitted a version on each event only.
+    if "schemaVersion" not in summary:
+        return 1
+    version = summary["schemaVersion"]
+    require(type(version) is int and version == 2, "지원하지 않는 Spring 요약 버전")
+    return version
+
+
+def matches(expected, observed):
+    # Spring compares JSON values. Python equality alone would treat true, 1 and 1.0 as equal.
+    return all(value is not None and json.dumps(observed.get(key), sort_keys=True) == json.dumps(value, sort_keys=True)
+               for key, value in expected.items())
+
+
 def validate_events(root: Path):
     summary = read(root / "summary.json")
-    run_id = summary["runId"]
-    require(re.fullmatch(r"[0-9a-f-]{36}", run_id) and root.name == run_id and (root / "index.md").is_file()
-            and (root / "COMPLETE").read_text().strip() == run_id, "통과한 Spring 실행만 연결할 수 있습니다.")
+    require(isinstance(summary, dict), "Spring 요약 형식 오류")
+    version = spring_version(summary)
+    run_id = summary.get("runId")
+    mode = summary.get("mode")
+    require(root.name == run_id and re.fullmatch(r"[0-9a-f-]{36}", run_id) and (root / "index.md").is_file()
+            and (root / "COMPLETE").is_file() and (root / "COMPLETE").read_text().strip() == run_id,
+            "통과한 Spring 실행만 연결할 수 있습니다.")
     events = [json.loads(line) for line in (root / "decisions.jsonl").read_bytes().splitlines()]
-    require(len(events) == len({e["eventId"] for e in events}) == summary["events"] == summary["PASS"] > 0
-            and summary["mode"] in {"spring-fixture", "full-real"}, "실행 건수 또는 사건 식별자가 일치하지 않습니다.")
-    for event in events:
-        require(event["runId"] == run_id and event["mode"] == summary["mode"]
-                and event["result"] == "PASS" and event["reason"] and event["expected"]
-                and all(value is not None and event["observed"].get(key) == value
-                        for key, value in event["expected"].items()), "실행 또는 관측값 불일치")
-        expected = {"V1": ["C01"], "MANUAL": ["C02"], "AUTO": ["C03", "C04"], "REPLACEMENT": ["C05"]}
-        refs = expected.get(event["variant"], []) if event["scenarioId"] == "S01" and summary["mode"] == "full-real" else []
-        require(event["agentCases"] == refs, "Spring과 Agent의 참조 관계 불일치")
-    required = {"S01": ("V1", "MANUAL", "AUTO", "REPLACEMENT"), "S02": ("REPEAT",),
-                "S03": ("DOWNLOAD",), "F01": ("OUTAGE",)}
-    if summary["mode"] == "spring-fixture":
+    require(all(isinstance(e, dict) and type(e.get("schemaVersion")) is int and e["schemaVersion"] == version
+                for e in events), "Spring 요약과 사건의 기록 버전 불일치")
+    require(all(isinstance(e.get(k), str) and e[k].strip() for e in events
+                for k in ("eventId", "scenarioId", "variant", "reason")), "사건 식별자 또는 사유 누락")
+    counts = {"events": len(events), "PASS": len(events)}
+    counts.update({key: 0 for key in ("FAIL", "INCOMPLETE") if key in summary})
+    require(len(events) == len({e["eventId"] for e in events}) > 0 and mode in ("spring-fixture", "full-real")
+            and matches(counts, summary), "실행 건수 또는 사건 식별자 불일치")
+
+    links = {"V1": ["C01"], "MANUAL": ["C02"], "AUTO": ["C03", "C04"], "REPLACEMENT": ["C05"]}
+    required = {"S01": links, "S02": ("REPEAT",), "S03": ("DOWNLOAD",), "F01": ("OUTAGE",)}
+    if mode == "spring-fixture":
         required.update(S06=("SATISFIED", "NEEDS_CONFIRMATION"), S07=(*"ABCDE", "REPLACED"),
-                        S08=("APPROVE", "REJECT", "CANCEL", "CONFLICT"))
+                        S08=S08_LEGACY if version == 1 else S08_AUTO)
     require(sorted((e["scenarioId"], e["variant"]) for e in events) ==
             sorted((key, variant) for key, values in required.items() for variant in values),
             "필수 사건 누락 또는 중복")
+    for event in events:
+        scenario, variant = event["scenarioId"], event["variant"]
+        expected, observed = event.get("expected"), event.get("observed")
+        require(event.get("runId") == run_id and event.get("mode") == mode and event.get("result") == "PASS"
+                and isinstance(expected, dict) and expected and isinstance(observed, dict)
+                and matches(expected, observed), "실행 또는 관측값 불일치")
+        if version == 2 and scenario == "S08":
+            require(matches(S08_AUTO[variant], expected), f"S08/{variant} 자동 발송 기대값 불일치")
+        refs = links[variant] if scenario == "S01" and mode == "full-real" else []
+        require(event.get("agentCases") == refs, "Spring과 Agent의 참조 관계 불일치")
     return summary, events
 
 
@@ -264,14 +299,15 @@ def build_index(root: Path, records: Path, summary: dict, events: list):
         bundle(db, private / "cases.json", records / "agent", source_commit=source["commit"])
         verify_bundle(records / "agent", REAL_TYPES, "real")
     entries = []
-    lines = ["# CP9 · " + summary["mode"], "", "[Spring 관측값](../index.md)", ""]
+    version = spring_version(summary)
+    lines = [f"# CP9 · {summary['mode']} · Spring 기록 v{version}", "", "[Spring 관측값](../index.md)", ""]
     for event in events:
         refs = [f"agent/case-{label}/summary.md" for label in event["agentCases"]]
         title = event["scenarioId"] + "/" + event["variant"]
         entries.append({"eventId": event["eventId"], "scenario": title, "agent": refs})
-        lines.append(f"- {title} · " + " ".join(f"[Agent]({ref})" for ref in refs))
-    write_json(records / "index.json", {"schemaVersion": 1, "runId": root.name, "mode": summary["mode"],
-               "remoteVerified": False, "events": entries})
+        lines.append(f"- {title}" + "".join(f" · [Agent]({ref})" for ref in refs))
+    write_json(records / "index.json", {"schemaVersion": 1, "springSchemaVersion": version,
+               "runId": root.name, "mode": summary["mode"], "remoteVerified": False, "events": entries})
     write_private(records / "index.md", "\n".join(lines) + "\n")
 
 

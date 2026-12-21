@@ -52,49 +52,143 @@ class Cp9Tests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             cp9.replay(folder)
 
-    def test_incomplete_mixed_or_unrelated_results_cannot_be_joined(self):
-        run_id = str(uuid.uuid4())
-        folder = self.root / run_id
-        folder.mkdir()
-        (folder / "index.md").write_text("report")
-        summary = {"runId": run_id, "mode": "spring-fixture", "PASS": 1, "events": 1}
-        event = {"runId": run_id, "mode": "spring-fixture", "scenarioId": "S02", "variant": "REPEAT",
-                 "eventId": "e01", "result": "PASS", "reason": "NO_CHANGE", "agentCases": [],
-                 "expected": {"analysis": 0}, "observed": {"analysis": 0}}
-        cp9.write_json(folder / "summary.json", summary)
-        def replace(**updates):
-            (folder / "decisions.jsonl").write_text(json.dumps({**event, **updates}) + "\n")
-        replace()
-        (folder / "COMPLETE").write_text("incomplete")
-        with self.assertRaises(ValueError):
-            cp9.validate_events(folder)
-        (folder / "COMPLETE").write_text(run_id)
-        for change in ({"runId": "another"}, {"agentCases": ["C01"]}, {"observed": {"analysis": 1}},
-                       {"result": "INCOMPLETE"}, {"mode": "full-real"}):
-            replace(**change)
-            with self.assertRaises(ValueError):
-                cp9.validate_events(folder)
-        replace()
-        with self.assertRaisesRegex(ValueError, "필수 사건"):
-            cp9.validate_events(folder)
-        with (folder / "decisions.jsonl").open("a") as log:
-            log.write(json.dumps(event) + "\n")
-        with self.assertRaises(ValueError):
-            cp9.validate_events(folder)
+    def spring_fixture(self, version, *, mode="spring-fixture", root=None):
+        root = root or self.root / str(uuid.uuid4())
+        root.mkdir(parents=True)
+        (root / "index.md").write_text("report")
+        (root / "COMPLETE").write_text(root.name)
+        events = []
 
+        def add(scenario, variant, labels=(), **values):
+            expected = values or {"ok": True}
+            events.append({"schemaVersion": version, "runId": root.name, "mode": mode,
+                           "eventId": f"e{len(events) + 1:03}", "scenarioId": scenario, "variant": variant,
+                           "agentCases": list(labels) if mode == "full-real" else [],
+                           "result": "PASS", "reason": "fixture", "expected": expected, "observed": expected.copy()})
+
+        add("S01", "V1", ["C01"])
+        add("S01", "MANUAL", ["C02"])
+        add("S01", "AUTO", ["C03", "C04"])
+        add("S02", "REPEAT")
+        add("S03", "DOWNLOAD")
+        add("F01", "OUTAGE")
+        add("S01", "REPLACEMENT", ["C05"])
+        if mode == "spring-fixture":
+            add("S06", "SATISFIED")
+            add("S06", "NEEDS_CONFIRMATION")
+            for variant in (*"ABCDE", "REPLACED"):
+                add("S07", variant)
+            if version == 1:
+                for variant in ("APPROVE", "REJECT", "CANCEL", "CONFLICT"):
+                    add("S08", variant)
+            else:
+                add("S08", "AUTO_SENT", approvalRequests=0, m2=1, senderCalls=1, status="SENT")
+                add("S08", "OPT_OUT", senderCalls=0, reason="NOTIFICATIONS_DISABLED")
+                add("S08", "STALE_REVIEW", senderCalls=0, reason="REVIEW_NO_LONGER_APPLICABLE")
+                add("S08", "DEDUPLICATED", notifications=1, m2=1, senderCalls=1)
+        summary = {"runId": root.name, "mode": mode, "PASS": len(events), "events": len(events),
+                   "FAIL": 0, "INCOMPLETE": 0}
+        if version == 2:
+            summary["schemaVersion"] = version
+        self.write_report(root, summary, events)
+        return root, summary, events
+
+    def write_report(self, root, summary, events):
+        cp9.write_json(root / "summary.json", summary)
+        (root / "decisions.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+
+    def test_indexes_show_original_spring_version_without_rewriting_evidence(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                root, summary, events = self.spring_fixture(version)
+                path = cp9.index(root)
+                data = cp9.read(path.with_suffix(".json"))
+                self.assertEqual(data["springSchemaVersion"], version)
+                self.assertIn(f"Spring 기록 v{version}", path.read_text())
+                self.assertEqual(len(data["events"]), 19)
+                self.assertEqual(cp9.validate_events(root), (summary, events))
+                with self.assertRaises(FileExistsError):
+                    cp9.index(root)
+
+    def test_summary_and_every_event_must_agree_on_a_supported_integer_version(self):
+        for version in (1, 2):
+            root, summary, events = self.spring_fixture(version)
+            for target in (summary, events[-1]):
+                for value in (None, True, False, str(version), float(version), 3, 3 - version):
+                    with self.subTest(version=version, target=target.get("eventId"), value=value), \
+                            patch.dict(target, schemaVersion=value):
+                        self.write_report(root, summary, events)
+                        with self.assertRaises(ValueError):
+                            cp9.validate_events(root)
+            wrong_summary = summary.copy()
+            if version == 1:
+                wrong_summary["schemaVersion"] = 1
+            else:
+                del wrong_summary["schemaVersion"]
+            self.write_report(root, wrong_summary, events)
+            with self.assertRaises(ValueError):
+                cp9.validate_events(root)
+            del events[0]["schemaVersion"]
+            self.write_report(root, summary, events)
+            with self.assertRaises(ValueError):
+                cp9.validate_events(root)
+
+    def test_incomplete_mixed_or_unrelated_results_cannot_be_joined(self):
+        for version in (1, 2):
+            root, summary, events = self.spring_fixture(version)
+            (root / "COMPLETE").write_text("incomplete")
+            with self.assertRaises(ValueError):
+                cp9.validate_events(root)
+            (root / "COMPLETE").write_text(root.name)
+            for change in ({"PASS": 18}, {"events": 19.0}, {"FAIL": 1}, {"INCOMPLETE": 1}):
+                self.write_report(root, {**summary, **change}, events)
+                with self.assertRaises(ValueError):
+                    cp9.validate_events(root)
+            for change in ({"runId": str(uuid.uuid4())}, {"agentCases": ["C01"]}, {"observed": {"ok": False}},
+                           {"result": "INCOMPLETE"}, {"mode": "full-real"}, {"eventId": events[1]["eventId"]}):
+                with self.subTest(version=version, change=change), patch.dict(events[0], change):
+                    self.write_report(root, summary, events)
+                    with self.assertRaises(ValueError):
+                        cp9.validate_events(root)
+            for variant in (events[-2]["variant"], "AUTO_SENT" if version == 1 else "APPROVE"):
+                with patch.dict(events[-1], variant=variant):
+                    self.write_report(root, summary, events)
+                    with self.assertRaises(ValueError):
+                        cp9.validate_events(root)
+            self.write_report(root, dict(summary, PASS=18, events=18), events[:-1])
+            with self.assertRaisesRegex(ValueError, "필수 사건"):
+                cp9.validate_events(root)
+
+    def test_v2_mail_contract_cannot_be_weakened_by_changing_expectations(self):
+        root, summary, events = self.spring_fixture(2)
+        for event in events[-4:]:
+            expected = event["expected"]
+            for field, value in expected.items():
+                wrong = [1 - value, bool(value), float(value), 0.5] if type(value) is int else ["wrong"]
+                missing = {key: val for key, val in expected.items() if key != field}
+                for changed in [missing, *({**expected, field: v} for v in wrong)]:
+                    with self.subTest(case=event["variant"], field=field, changed=changed), \
+                            patch.dict(event, expected=changed, observed=changed):
+                        self.write_report(root, summary, events)
+                        with self.assertRaises(ValueError):
+                            cp9.validate_events(root)
+        for wrong in (True, 1.0, 0.5):
+            with patch.dict(events[-1]["observed"], senderCalls=wrong):
+                self.write_report(root, summary, events)
+                with self.assertRaises(ValueError):
+                    cp9.validate_events(root)
 
     def test_index_failure_leaves_room_for_retry(self):
-        events = [{"eventId": "e01", "scenarioId": "S01", "variant": "AUTO", "agentCases": []}]
-        with patch.object(cp9, "validate_events", return_value=({"mode": "spring-fixture"}, events)):
-            with patch.object(cp9, "write_private", side_effect=OSError("interrupted")):
-                with self.assertRaises(OSError):
-                    cp9.index(self.root)
-            self.assertFalse((self.root / "execution-records").exists())
-            self.assertTrue(cp9.index(self.root).is_file())
-            with self.assertRaises(FileExistsError):
-                cp9.index(self.root)
+        root, _, _ = self.spring_fixture(2)
+        with patch.object(cp9, "write_private", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                cp9.index(root)
+        self.assertFalse((root / "execution-records").exists())
+        self.assertTrue(cp9.index(root).is_file())
+        with self.assertRaises(FileExistsError):
+            cp9.index(root)
 
-    def real_fixture(self):
+    def real_fixture(self, version=2):
         run_id = str(uuid.uuid4())
         root = self.root / "reports/cp9" / run_id
         private = self.root / "cp9-private" / run_id
@@ -138,39 +232,38 @@ class Cp9Tests(unittest.TestCase):
             cases.append(case)
         cp9.write_json(private / "agent/source.json", {"runId": run_id, "commit": "a" * 40})
         cp9.write_json(private / "cases.json", {"runId": run_id, "cases": cases})
-        root.mkdir(parents=True)
-        events = []
-        for scenario, variant, labels in (("S01", "V1", ["C01"]), ("S01", "MANUAL", ["C02"]),
-                                          ("S01", "AUTO", ["C03", "C04"]), ("S02", "REPEAT", []),
-                                          ("S03", "DOWNLOAD", []), ("F01", "OUTAGE", []),
-                                          ("S01", "REPLACEMENT", ["C05"])):
-            events.append({"eventId": variant, "scenarioId": scenario, "variant": variant, "agentCases": labels,
-                           "runId": run_id, "mode": "full-real", "result": "PASS", "reason": "fixture",
-                           "expected": {"ok": True}, "observed": {"ok": True}})
-        cp9.write_json(root / "summary.json", {"runId": run_id, "mode": "full-real", "PASS": 7, "events": 7})
-        (root / "decisions.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
-        (root / "index.md").write_text("report")
-        (root / "COMPLETE").write_text(run_id)
+        self.spring_fixture(version, mode="full-real", root=root)
         return root, private, cases, db
 
-    def test_real_index_links_unique_spring_attempts_and_uses_run_time_commit(self):
-        root, _, cases, _ = self.real_fixture()
+    def test_full_real_keeps_seven_events_and_the_same_agent_links(self):
+        for version in (1, 2):
+            root, summary, events = self.spring_fixture(version, mode="full-real")
+            self.assertEqual(len(cp9.validate_events(root)[1]), 7)
+            for change in ({"agentCases": ["C04", "C03"]}, {"schemaVersion": 3 - version}):
+                with patch.dict(events[2], change):
+                    self.write_report(root, summary, events)
+                    with self.assertRaises(ValueError):
+                        cp9.validate_events(root)
 
+    def test_real_index_links_unique_spring_attempts_and_uses_run_time_commit(self):
         def synthetic_trace(db, analysis_id, *, job):
             summary = summarize(job, [])
             summary.update(traceStatus="COMPLETE", executionMode="real", sourceMode="mysql",
                            tools={"calls": 1}, models={"calls": 1})
             return summary, []
 
-        with patch("agent.trace_export.inspect_record", side_effect=synthetic_trace):
-            records = cp9.index(root).parent
-        self.assertEqual(cp9.read(records / "agent/case-C05/summary.json")["sourceCommit"], "a" * 40)
-        published = "".join(path.read_text() for path in records.rglob("*") if path.is_file())
-        for key in ("springAttemptId", "idempotencyKey", "triggerSource", "reviewId", "documentId"):
-            self.assertNotIn(key, published)
-        for case in cases:
-            self.assertNotIn(case["analysisId"], published)
-            self.assertNotIn(case["idempotencyKey"], published)
+        for version in (1, 2):
+            root, _, cases, _ = self.real_fixture(version)
+            with patch("agent.trace_export.inspect_record", side_effect=synthetic_trace):
+                records = cp9.index(root).parent
+            self.assertEqual(cp9.read(records / "index.json")["springSchemaVersion"], version)
+            self.assertEqual(cp9.read(records / "agent/case-C05/summary.json")["sourceCommit"], "a" * 40)
+            published = "".join(path.read_text() for path in records.rglob("*") if path.is_file())
+            for key in ("springAttemptId", "idempotencyKey", "triggerSource", "reviewId", "documentId"):
+                self.assertNotIn(key, published)
+            for case in cases:
+                self.assertNotIn(case["analysisId"], published)
+                self.assertNotIn(case["idempotencyKey"], published)
 
     @patch.object(cp9, "bundle", side_effect=AssertionError("invalid mapping reached export"))
     def test_real_index_rejects_swapped_cases_and_unrelated_inputs(self, _export):

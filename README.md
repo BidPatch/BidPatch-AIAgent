@@ -1,6 +1,6 @@
 # BidPatch AI Agent
 
-공공 IT 입찰 담당자가 공고를 추적하면 Deep Agents가 최초 요건을 정리하고, 정정 전후의 문서와 기존 제안서를 검토합니다. 사용자의 제출 이력에 따른 마감 알림과 메일 승인 여부는 Spring이 처리합니다.
+공공 IT 입찰 담당자가 공고를 추적하면 Deep Agents가 최초 요건을 정리하고, 정정 전후의 문서와 기존 제안서를 검토합니다. Spring은 제출 이력에 따라 마감 알림을 처리합니다. 정정 후 자동 검토에서 보완할 항목이 발견되면 이메일 수신을 켠 사용자의 인증된 주소로 Spring이 안내를 보냅니다.
 
 ## 1A · 키 없이 실행
 
@@ -24,7 +24,7 @@ agent/.venv/bin/python -m agent.cp9 replay
 | S04 · 중복 | 동일 요청은 분석 ID 재사용, 동일 키와 다른 본문은 409, 전체 분석 5건 |
 | S05 · 보류 | E의 판정 변경 횟수와 원인 확인 |
 
-1A는 [직접 작성한 DOCX 예제](agent/examples/cp8/README.md)를 만듭니다. 각 분석은 명시적으로 요청합니다. 자동 예약, 사용자별 개입과 침묵, 외부 발송 통제는 Server의 `./gradlew cp9Replay`에서 별도로 확인합니다. 이때는 [같은 조항의 PDF](agent/examples/cp9/fixtures.py)를 사용합니다. 테스트용 PDF 4개는 Server 저장소에 있습니다.
+1A는 [직접 작성한 DOCX 예제](agent/examples/cp8/README.md)를 만듭니다. 각 분석은 명시적으로 요청합니다. 자동 검토 예약과 사용자별 메일 발송·생략은 Server의 `./gradlew cp9Replay`에서 모의 발송기로 확인합니다. 이때는 [같은 조항의 PDF](agent/examples/cp9/fixtures.py)를 사용합니다. 테스트용 PDF 4개는 Server 저장소에 있습니다.
 
 ## 선택형 실모델 통합
 
